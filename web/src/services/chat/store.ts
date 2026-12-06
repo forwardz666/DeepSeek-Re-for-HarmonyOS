@@ -12,8 +12,15 @@ import {
   type ResolvedChatTarget,
 } from '../api/chatConfig.js'
 import { ApiError, streamChatMessage } from '../api/client.js'
-import { buildWebSearchPrompt, searchDeepSeek } from '../api/webSearch.js'
-import type { CreateMessageRequest, MessageParam, MessageUsage } from '../api/types.js'
+import { searchDeepSeek } from '../api/webSearch.js'
+import { readUrlPage, type ReadUrlPage } from '../api/readUrl.js'
+import type { ClientToolExecution, ClientToolExecutor } from '../api/openaiChat.js'
+import type {
+  CreateMessageRequest,
+  MessageParam,
+  MessageUsage,
+  WebSearchApiResult,
+} from '../api/types.js'
 import {
   extractFileIds,
   getFileErrorCode,
@@ -75,7 +82,6 @@ import {
 import {
   toSessionSummary,
   type AssistantMessage,
-  type ExternalSearchState,
   type PdfDocumentState,
   type FileAttachment,
   type Message,
@@ -1594,7 +1600,6 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   let invalidatedRetries = 0
   try {
     let pdfPrompt = ''
-    let webSearchPrompt = ''
     const pdfFilesForStatus = custom ? collectPdfFiles(request) : []
     if (pdfFilesForStatus.length > 0) {
       const onPdfStatus = (pdfDocument: PdfDocumentState) => {
@@ -1634,81 +1639,115 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       }
     }
 
-    // 外部接口没有内置搜索。搜索开关开启且存在 DeepSeek Key 时，先调用
-    // DeepSeek Search API，再把结构化结果作为本轮 system 上下文交给 LongCat。
-    if (custom && (initial.search ?? false)) {
-      const query = Array.from(request.question.content.trim()).slice(0, 128).join('')
-      const searching: ExternalSearchState = {
-        status: 'searching',
-        query,
-        results: [],
-      }
-      reply = { ...reply, externalSearch: searching }
-      updateReply(sessionId, reply)
-      persist(sessionId)
-
-      const settleSearchError = (error: ApiError) => {
-        const failed: ExternalSearchState = {
-          status: 'error',
-          query,
+    const searchedQueries = new Map<string, WebSearchApiResult[]>()
+    const readPages = new Map<string, ReadUrlPage>()
+    let searchCount = 0
+    let readCount = 0
+    let toolCallCount = 0
+    const executeClientTools: ClientToolExecutor = async (calls, round) => {
+      void round
+      const executions: ClientToolExecution[] = []
+      for (const call of calls) {
+        const fail = (message: string): ClientToolExecution => ({
+          call,
+          query: '',
           results: [],
-          error: error.message,
+          output: JSON.stringify({ error: message }),
+          error: message,
+        })
+        if (call.name === 'read_url') {
+          let url = ''
+          try {
+            const value = JSON.parse(call.arguments) as { url?: unknown }
+            url = typeof value.url === 'string' ? value.url.trim() : ''
+          } catch {
+            executions.push(fail('Invalid read_url arguments'))
+            continue
+          }
+          if (!url) {
+            executions.push(fail('read_url requires a URL'))
+            continue
+          }
+          let page = readPages.get(url)
+          if (!page) {
+            if (readCount >= 10) {
+              executions.push(fail('Page read limit reached for this answer'))
+              continue
+            }
+            if (toolCallCount >= 20) {
+              executions.push(fail('Web tool call limit reached for this answer'))
+              continue
+            }
+            try {
+              page = await readUrlPage(url, storedKey ?? '', signal)
+              readCount += 1
+              toolCallCount += 1
+              readPages.set(url, page)
+            } catch (error) {
+              executions.push(fail(error instanceof Error ? error.message : String(error)))
+              continue
+            }
+          }
+          executions.push({
+            call,
+            query: '',
+            results: [],
+            page,
+            output: JSON.stringify({ url: page.url, title: page.title, text: page.text }),
+          })
+          continue
         }
-        reply = {
-          ...settleReply(reply, 'error', Date.now(), {
-            kind: error.kind,
-            message: error.message,
-            status: error.status,
-            localMessage: error.localMessage,
-          }),
-          externalSearch: failed,
+        if (call.name !== 'web_search') {
+          executions.push(fail(`Unknown tool: ${call.name}`))
+          continue
         }
-        updateReply(sessionId, reply)
-        persist(sessionId)
-      }
-
-      if (!storedKey) {
-        settleSearchError(new ApiError('protocol', { key: 'externalApiSearchNeedsDsKey' }))
-        return
-      }
-      if (!query) {
-        settleSearchError(new ApiError('protocol', { key: 'messageSearchNoResult' }))
-        return
-      }
-      try {
-        const results = await searchDeepSeek(query, storedKey, signal)
-        if (signal.aborted) {
-          reply = settleReply(reply, 'stopped', Date.now())
-          updateReply(sessionId, reply)
-          persist(sessionId)
-          return
+        let query = ''
+        try {
+          const value = JSON.parse(call.arguments) as { query?: unknown }
+          query = typeof value.query === 'string' ? value.query.trim() : ''
+        } catch {
+          executions.push(fail('Invalid web_search arguments'))
+          continue
         }
-        if (results.length === 0) {
-          throw new ApiError('protocol', { key: 'messageSearchNoResult' })
+        if (!query) {
+          executions.push(fail('web_search requires a non-empty query'))
+          continue
         }
-        const done: ExternalSearchState = {
-          status: 'done',
+        let results = searchedQueries.get(query)
+        if (!results) {
+          if (!storedKey) {
+            executions.push(fail('DeepSeek API key is required for web search'))
+            continue
+          }
+          if (searchCount >= 20 || toolCallCount >= 20) {
+            executions.push(fail('Web tool call limit reached for this answer'))
+            continue
+          }
+          try {
+            results = await searchDeepSeek(query, storedKey, signal)
+            searchCount += 1
+            toolCallCount += 1
+            searchedQueries.set(query, results)
+          } catch (error) {
+            executions.push(fail(error instanceof Error ? error.message : String(error)))
+            continue
+          }
+        }
+        const compact = results.map((result) => ({
+          title: result.title,
+          url: result.url,
+          snippet: result.summary || result.snippet,
+          site_name: result.siteName,
+          published_at: result.publishedAt,
+        }))
+        executions.push({
+          call,
           query,
           results,
-        }
-        reply = { ...reply, externalSearch: done }
-        webSearchPrompt = buildWebSearchPrompt(query, results)
-        updateReply(sessionId, reply)
-        persist(sessionId)
-      } catch (error) {
-        if (signal.aborted) {
-          reply = settleReply(reply, 'stopped', Date.now())
-          updateReply(sessionId, reply)
-          persist(sessionId)
-          return
-        }
-        const searchError =
-          error instanceof ApiError
-            ? error
-            : new ApiError('network', error instanceof Error ? error.message : String(error))
-        settleSearchError(searchError)
-        return
+          output: JSON.stringify(compact),
+        })
       }
+      return executions
     }
 
     for (;;) {
@@ -1800,14 +1839,21 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         const body: CreateMessageRequest = {
           model: reply.model ?? DEFAULT_CHAT_MODEL,
           max_tokens: maxOutputTokens,
-          system: custom ? [pdfPrompt, webSearchPrompt].filter(Boolean).join('\n\n') : SYSTEM_PROMPT,
+          system: custom ? pdfPrompt : SYSTEM_PROMPT,
           messages,
           thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
+          search: initial.search ?? false,
           safety_check: SAFETY_CHECK,
           tools: serverTools(initial.search ?? false),
           ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
         }
-        const events = streamChatMessage(apiConfig, apiKey, body, signal)
+        const events = streamChatMessage(
+          apiConfig,
+          apiKey,
+          body,
+          signal,
+          custom ? executeClientTools : undefined
+        )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
           receivedContent ||= event.type === 'content_block_start'

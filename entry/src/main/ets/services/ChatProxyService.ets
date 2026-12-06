@@ -46,6 +46,16 @@ interface TestEvent {
   body: string
 }
 
+interface PageEvent {
+  id: string
+  ok: boolean
+  url: string
+  status: number
+  contentType: string
+  body: string
+  error: string
+}
+
 class PendingChat {
   readonly id: string
   readonly request: http.HttpRequest
@@ -75,6 +85,7 @@ export class ChatProxyService {
   private readonly storage: StorageService
   private readonly requests: Map<string, PendingChat> = new Map<string, PendingChat>()
   private readonly tests: Map<string, http.HttpRequest> = new Map<string, http.HttpRequest>()
+  private readonly readers: Map<string, http.HttpRequest> = new Map<string, http.HttpRequest>()
   private sequence: number = 0
 
   constructor(host: BridgeHost, storage: StorageService) {
@@ -358,6 +369,58 @@ export class ChatProxyService {
     return id
   }
 
+  /** GET 公网网页；由 Web 侧解析正文，并限制响应体大小。 */
+  fetchWebPage(url: string): string {
+    if (!/^https?:\/\//i.test(url)) {
+      return ''
+    }
+    const id = `page-${Date.now()}-${++this.sequence}`
+    const request = http.createHttp()
+    this.readers.set(id, request)
+    const options: http.HttpRequestOptions = {
+      method: http.RequestMethod.GET,
+      header: {
+        'Accept': 'text/html,application/xhtml+xml,text/plain;q=0.8'
+      },
+      expectDataType: http.HttpDataType.STRING,
+      connectTimeout: 15000,
+      readTimeout: 30000,
+      maxLimit: 2 * 1024 * 1024
+    }
+    request.request(url, options)
+      .then((response: http.HttpResponse) => {
+        const status = Number(response.responseCode)
+        const body = typeof response.result === 'string' ? response.result : ''
+        const event: PageEvent = {
+          id: id,
+          ok: status >= 200 && status < 300,
+          url: url,
+          status: status,
+          contentType: 'text/html',
+          body: body,
+          error: status >= 200 && status < 300 ? '' : body.substring(0, 500)
+        }
+        this.host.dispatchEvent('android-web-page', JSON.stringify(event))
+        this.readers.delete(id)
+        request.destroy()
+      })
+      .catch((err: BusinessError) => {
+        const event: PageEvent = {
+          id: id,
+          ok: false,
+          url: url,
+          status: 0,
+          contentType: '',
+          body: '',
+          error: JSON.stringify(err)
+        }
+        this.host.dispatchEvent('android-web-page', JSON.stringify(event))
+        this.readers.delete(id)
+        request.destroy()
+      })
+    return id
+  }
+
   release(): void {
     for (const id of Array.from(this.requests.keys())) {
       this.cancel(id)
@@ -370,5 +433,13 @@ export class ChatProxyService {
       }
     }
     this.tests.clear()
+    for (const request of this.readers.values()) {
+      try {
+        request.destroy()
+      } catch (err) {
+        // 请求可能已经结束。
+      }
+    }
+    this.readers.clear()
   }
 }

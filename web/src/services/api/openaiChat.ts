@@ -5,6 +5,7 @@ import type {
   MessageUsage,
   StopReason,
   UserBlockParam,
+  WebSearchApiResult,
 } from './types.js'
 
 type OpenAIFormat = Exclude<ChatApiFormat, 'messages'>
@@ -81,12 +82,46 @@ export const openAIRequest = (
     input: messages,
     instructions: body.system || undefined,
     max_output_tokens: body.max_tokens,
-    reasoning: deepSeek
+    reasoning: (deepSeek || supportsThinking)
       ? { effort: body.thinking.type === 'enabled' ? 'high' : 'none' }
       : undefined,
     store: false,
   }
 }
+
+export type ChatToolCallDelta = {
+  index: number
+  id?: string
+  name?: string
+  arguments?: string
+}
+
+export type OpenAIToolFrame =
+  | { event: 'start'; itemId: string; callId: string; name: string; arguments: string }
+  | { event: 'delta'; itemId: string; delta: string }
+  | { event: 'done'; itemId: string; callId: string; name: string; arguments: string }
+
+export type ResponsesToolCall = {
+  itemId: string
+  callId: string
+  name: string
+  arguments: string
+}
+
+export type ClientToolExecution = {
+  call: ResponsesToolCall
+  query: string
+  results: WebSearchApiResult[]
+  output: string
+  error?: string
+  /** read_url 返回的网页正文；web_search 时为 undefined。 */
+  page?: { url: string; title: string; text: string }
+}
+
+export type ClientToolExecutor = (
+  calls: ResponsesToolCall[],
+  round: number
+) => Promise<ClientToolExecution[]>
 
 type OpenAIFrame = {
   text?: string
@@ -96,6 +131,9 @@ type OpenAIFrame = {
   usage?: MessageUsage
   title?: string
   error?: { message: string; code?: string }
+  tool?: OpenAIToolFrame
+  toolCalls?: ResponsesToolCall[]
+  toolDeltas?: ChatToolCallDelta[]
 }
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -152,12 +190,33 @@ const readChatChunk = (payload: Record<string, unknown>): OpenAIFrame => {
   const choice = record(Array.isArray(payload.choices) ? payload.choices[0] : null)
   const delta = record(choice.delta)
   const finish = asString(choice.finish_reason)
+  const rawToolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : []
+  const toolDeltas = rawToolCalls.flatMap((value, fallbackIndex): ChatToolCallDelta[] => {
+    const item = record(value)
+    const fn = record(item.function)
+    const index = typeof item.index === 'number' ? item.index : fallbackIndex
+    const id = asString(item.id)
+    const name = asString(fn.name)
+    const args = asString(fn.arguments)
+    if (id === undefined && name === undefined && args === undefined) {
+      return []
+    }
+    return [
+      {
+        index,
+        ...(id !== undefined ? { id } : {}),
+        ...(name !== undefined ? { name } : {}),
+        ...(args !== undefined ? { arguments: args } : {}),
+      },
+    ]
+  })
   return {
     text: asString(delta.content) ?? asString(delta.refusal),
     thinking: reasoningText(delta.reasoning_content) ?? reasoningText(delta.reasoning) ?? reasoningText(delta.thinking),
     stop: finish && Object.hasOwn(stopReasons, finish) ? stopReasons[finish] : undefined,
     usage: openAIUsage(payload.usage, 'chat'),
     title: asString(delta.title),
+    ...(toolDeltas.length > 0 ? { toolDeltas } : {}),
   }
 }
 
@@ -170,12 +229,63 @@ const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
     case 'response.reasoning_text.delta':
     case 'response.reasoning_summary_text.delta':
       return { thinking: asString(payload.delta) }
-    case 'response.completed':
+    case 'response.completed': {
+      const output = Array.isArray(response.output) ? response.output : []
+      const toolCalls = output.flatMap((value): ResponsesToolCall[] => {
+        const item = record(value)
+        if (item.type !== 'function_call') {
+          return []
+        }
+        return [
+          {
+            itemId: asString(item.id) ?? '',
+            callId: asString(item.call_id) ?? '',
+            name: asString(item.name) ?? '',
+            arguments: asString(item.arguments) ?? '',
+          },
+        ]
+      })
       return {
         done: true,
-        stop: 'end_turn',
+        stop: toolCalls.length > 0 ? 'tool_use' : 'end_turn',
         usage: openAIUsage(response.usage, 'responses'),
         title: asString(response.title),
+        ...(toolCalls.length > 0 ? { toolCalls } : {}),
+      }
+    }
+    case 'response.output_item.added':
+    case 'response.output_item.done': {
+      const item = record(payload.item)
+      if (item.type !== 'function_call') {
+        return {}
+      }
+      return {
+        tool: {
+          event: payload.type === 'response.output_item.added' ? 'start' : 'done',
+          itemId: asString(item.id) ?? '',
+          callId: asString(item.call_id) ?? '',
+          name: asString(item.name) ?? '',
+          arguments: asString(item.arguments) ?? '',
+        },
+      }
+    }
+    case 'response.function_call_arguments.delta':
+      return {
+        tool: {
+          event: 'delta',
+          itemId: asString(payload.item_id) ?? '',
+          delta: asString(payload.delta) ?? '',
+        },
+      }
+    case 'response.function_call_arguments.done':
+      return {
+        tool: {
+          event: 'done',
+          itemId: asString(payload.item_id) ?? '',
+          callId: asString(payload.call_id) ?? '',
+          name: asString(payload.name) ?? '',
+          arguments: asString(payload.arguments) ?? '',
+        },
       }
     case 'response.incomplete': {
       const reason = record(response.incomplete_details).reason

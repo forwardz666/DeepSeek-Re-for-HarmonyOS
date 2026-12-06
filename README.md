@@ -46,6 +46,53 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 
 ## 更新记录
 
+### v1.0.71
+
+- **修复 read_url 抓取失败**：网页读取改为优先调用 DeepSeek Fetch API `POST /v1/tools/fetch`，使用服务端抓取和 Markdown 正文；原生 HTTP/fetch 只作为回退。这样与 DeepSeek 网页端/联网工具的抓取后端一致，不再由 ArkWeb 的 CORS 或 JS 渲染问题直接导致失败。
+- **工具轮数与 DeepSeek 对齐**：DeepSeek 文档说明深度思考搜索最多约 20 次工具调用。外部模型运行时从“3 轮 / 8 次搜索”调整为：最多约 20 次工具调用、单轮最多 10 个、每个回答最多读取 10 个网页。
+- **错误提示修复**：达到上限时不再显示英文 `Too many web search rounds`，改为明确的中文/英文工具调用上限提示。
+- **搜索 query/URL 去重继续保留**：重复搜索词或重复网页不重复消耗工具调用预算。
+- **read_url 安全边界保留**：DeepSeek Fetch API 与本地回退都只接受公网 HTTP/HTTPS，并拒绝本机/内网地址。
+- **注意**：DeepSeek 的“约 20 次”是单次服务端请求内部的工具调用预算；外部模型需要多轮客户端请求，因此这里做等价映射，并不保证与每个模型的实际行为完全一致。
+
+### v1.0.70
+
+- **新增 read_url 工具**：外部模型可以在 web_search 之后读取具体公网网页正文，再把正文作为工具结果回填模型。
+- **网页正文抽取**：应用内解析 HTML，移除脚本、样式、导航等无关内容，限制正文长度后交给模型。
+- **原生网页读取**：Harmony 使用原生 HTTP 获取公网页面，绕开 WebView CORS；桌面环境使用 fetch 回退。
+- **安全限制**：只允许公网 HTTP/HTTPS，拒绝 localhost、内网和物理地址；单次最多读取 4 个网页，响应体限制 2 MB。
+- **搜索运行时完整化**：三类外部工具协议都同时支持 web_search 和 read_url，继续沿用搜索轮次、query 去重、结果来源和历史归档。
+- **历史归档降级兼容**：客户端 read_url 没有 DeepSeek 加密签名时，归档为普通打开页面步骤，保留 URL、标题和摘要。
+- **服务商工具测试**：服务商设置增加“测试工具调用”，用一次极短的模型请求确认是否会发起标准 web_search；不会实际执行搜索。
+- **版本规划完成**：v1.0.67→v1.0.70 的外部模型联网工具目标全部实现；DB schema 仍为 13。
+
+### v1.0.69
+
+- **新增 Anthropic Messages 客户端工具调用**：支持 `tool_use`、`input_json_delta`、`tool_result`，支持分片参数聚合和多轮工具循环。
+- **扩展外部服务商工具协议**：现在支持 `OpenAI Responses`、`OpenAI Chat Completions` 和 `Anthropic Messages`；协议必须与接口格式匹配。
+- **统一工具运行时**：三种协议共用 `web_search`、DeepSeek Search API、搜索轮次限制、query 去重、搜索步骤/来源归档和“该模型不支持联网搜索”能力限制。
+- **稳定性处理**：工具错误、参数损坏、重复 query、单轮调用超限、轮次超限均走统一错误处理，不把原始工具标记写入正文。
+- **仍未实现 read_url**：按照新版本规划，网页阅读功能定为 v1.0.70。
+
+### v1.0.68
+
+- **新增 OpenAI Chat Completions 工具调用**：支持 `tools`、`delta.tool_calls`、`finish_reason: tool_calls`、assistant `tool_calls` 和 `role: tool` 结果回填。
+- **工具协议选择扩展**：外部服务商可以选择 `OpenAI Responses` 或 `OpenAI Chat Completions`；只有协议与接口格式匹配时搜索开关才启用。
+- **工具参数聚合**：Chat Completions 的工具名和 JSON 参数按 SSE `tool_calls.index` 聚合，支持分片到达。
+- **未支持模型继续禁用搜索**：格式和工具协议不匹配的服务商显示“该模型不支持联网搜索”。
+- **保持搜索运行时边界**：统一使用 DeepSeek Search API；最多 3 轮、每轮 4 个调用、总计 8 次搜索；搜索结果进入现有历史和归档结构。
+- **未实现 read_url**：留到 v1.1.0；未实现自动工具探测按钮，当前由服务商配置手动选择协议。
+
+### v1.0.67
+
+- **新增 Provider 无关的客户端工具运行时**：外部模型可以通过标准工具协议调用 App 的 `web_search`，App 执行 DeepSeek Search API 并把结果回填模型后继续生成。
+- **LongCat 切换 Responses API**：LongCat 的 Chat Completions 文档没有工具调用参数，Responses API 支持 `tools`、`parallel_tool_calls` 和 `function_call_output`，因此 LongCat 预设迁移到 `/openai/v1/responses`。
+- **搜索开关按能力启用**：只有声明了 `openai-responses` 工具协议的服务商可以开启联网搜索；其他模型显示“该模型不支持联网搜索”并禁用开关。
+- **搜索循环限制**：最多 3 轮工具调用、每轮最多 4 次调用、总计最多 8 次搜索，重复 query 自动复用。
+- **工具历史和归档**：客户端搜索步骤及来源转换成现有搜索工具块，随聊天历史和导出归档保存；不保存原始 provider 工具 JSON。
+- **保持安全边界**：未实现 `read_url`；外部搜索仍使用 DeepSeek API Key；Native Bridge、Provider 路由和 DB schema v13 不变。
+- **旧版 LongCat 迁移**：仅当服务商名称、Chat Completions Endpoint 和 format 都匹配旧 LongCat 预设时，自动切换到 Responses API；自定义 Endpoint 不强制修改。
+
 ### v1.0.66
 
 - **同步 chat-demo v0.1.4 导入能力**：历史导入进度独立于设置面板生命周期，关闭设置后重新打开仍能看到进度和结果。
@@ -356,7 +403,7 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 
 - **开发者模式 + hdc 安装（推荐）**：在设备的「设置 → 关于」中连点版本号开启开发者模式，随后：
   ```bash
-  hdc install dsreplica-1.0.66-unsigned.hap
+  hdc install dsreplica-1.0.71-unsigned.hap
   ```
 - **DevEco Studio 签名后安装**：使用 DevEco Studio 的「Build → Build App(s)/Hap(s)」或在工程中配置你自己的 `signingConfigs` 签名后安装。仓库内的 `build-profile.json5` 出于安全考虑未附带任何签名材料。
 

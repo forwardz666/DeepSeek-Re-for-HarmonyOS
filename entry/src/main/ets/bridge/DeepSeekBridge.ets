@@ -148,6 +148,11 @@ export class DeepSeekBridge extends BridgeHost {
     return this.chatProxy.test(url, apiKey)
   }
 
+  /** 读取公网网页；结果经 android-web-page 回传。 */
+  fetchWebPage(url: string): string {
+    return this.chatProxy.fetchWebPage(url)
+  }
+
   /** 页面销毁时取消仍在进行的流，避免旧回调写入已关闭的 WebView。 */
   releaseChatProxy(): void {
     this.chatProxy.release()

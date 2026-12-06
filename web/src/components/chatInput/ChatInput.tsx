@@ -111,8 +111,9 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   const search = useSettings((state) => state.search)
   const thinkingAvailable = currentTarget.capabilities.thinking
   const effectiveThinking = thinkingAvailable ? thinking : false
-  // 外部接口没有内置搜索；配置了 DeepSeek Key 时，由 App 调用 DS Search API。
-  const searchAvailable = !customEndpoint || Boolean(apiKey)
+  // 外部接口需要 Provider 声明标准工具协议；搜索由 App 执行 DeepSeek Search API。
+  const searchSupported = currentTarget.supportsSearch
+  const searchAvailable = searchSupported && (!customEndpoint || Boolean(apiKey))
   const effectiveSearch = searchAvailable ? search : false
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -584,11 +585,13 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                 </Tooltip>
                 <Tooltip
                   content={
-                    customEndpoint
-                      ? apiKey
-                        ? t('externalApiSearchProvidedByDeepSeek')
-                        : t('externalApiSearchNeedsDsKey')
-                      : t('deactivatedSearchTooltip')
+                    !searchSupported
+                      ? t('externalApiSearchUnsupported')
+                      : customEndpoint
+                        ? apiKey
+                          ? t('externalApiSearchProvidedByDeepSeek')
+                          : t('externalApiSearchNeedsDsKey')
+                        : t('deactivatedSearchTooltip')
                   }
                 >
                   <button
@@ -603,7 +606,11 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                     data-unavailable={searchAvailable ? undefined : ''}
                     onClick={() => {
                       if (!searchAvailable) {
-                        showToast(t('externalApiSearchNeedsDsKey'))
+                        showToast(
+                          searchSupported
+                            ? t('externalApiSearchNeedsDsKey')
+                            : t('externalApiSearchUnsupported')
+                        )
                         return
                       }
                       setSearch(!search)

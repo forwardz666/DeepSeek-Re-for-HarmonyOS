@@ -10,6 +10,13 @@ export const CHAT_API_FORMATS = {
 
 export type ChatApiFormat = keyof typeof CHAT_API_FORMATS
 
+/** 外部 Provider 使用的客户端工具调用协议；目前只实现标准 OpenAI Responses。 */
+export type ExternalToolProtocol =
+  | 'none'
+  | 'openai-responses'
+  | 'openai-chat'
+  | 'anthropic-messages'
+
 /**
  * 单次请求实际使用的接口配置。
  * 外部 Provider 的 endpoint/key 由 Provider 提供，model/thinking 由 Model 提供。
@@ -24,6 +31,8 @@ export type ChatConfig = {
   supportsThinking: boolean
   /** 外部服务商 ID；原生代理用它从最新 Provider 目录中取对应 API Key。 */
   providerId?: string
+  /** 外部 Provider 的客户端工具调用协议。 */
+  toolProtocol?: ExternalToolProtocol
 }
 
 /** 旧版单模型外部配置；只用于从 v1.0.50 及更早数据迁移。 */
@@ -41,6 +50,8 @@ export type ChatProviderConfig = {
   endpoint: string
   format: ChatApiFormat
   apiKey: string
+  /** 该服务商是否支持由 App 执行的标准工具调用。 */
+  toolProtocol: ExternalToolProtocol
 }
 
 export type ChatModelConfig = {
@@ -85,6 +96,8 @@ export type ResolvedChatTarget = {
   apiModelId: string
   apiConfig: ChatConfig
   capabilities: ChatModelCapabilities
+  /** 当前目标是否支持联网搜索工具。 */
+  supportsSearch: boolean
   ready: boolean
 }
 
@@ -153,9 +166,10 @@ export const LONG_CAT_PROVIDER_TEMPLATE: ChatProviderConfig = {
   id: EXTERNAL_PROVIDER_ID,
   name: 'LongCat',
   kind: 'external',
-  endpoint: 'https://api.longcat.chat/openai/v1/chat/completions',
-  format: 'chat',
+  endpoint: 'https://api.longcat.chat/openai/v1/responses',
+  format: 'responses',
   apiKey: '',
+  toolProtocol: 'openai-responses',
 }
 
 export const LONG_CAT_MODEL_TEMPLATE: ChatModelConfig = {
@@ -236,20 +250,40 @@ const normalizeExternalProvider = (value: unknown): ChatProviderConfig | null =>
   ) {
     return null
   }
-  const endpoint = typeof input.endpoint === 'string' ? parseChatEndpoint(input.endpoint) : null
+  let endpoint = typeof input.endpoint === 'string' ? parseChatEndpoint(input.endpoint) : null
+  let format = input.format
   if (
     !endpoint ||
-    (input.format !== 'messages' && input.format !== 'chat' && input.format !== 'responses')
+    (format !== 'messages' && format !== 'chat' && format !== 'responses')
   ) {
     return null
   }
+  const name = input.name.trim()
+  let toolProtocol: ExternalToolProtocol =
+    input.toolProtocol === 'openai-responses' ||
+    input.toolProtocol === 'openai-chat' ||
+    input.toolProtocol === 'anthropic-messages'
+      ? input.toolProtocol
+      : 'none'
+  // v1.0.66 及更早版本的 LongCat 预设使用 Chat Completions；
+  // LongCat 只在 Responses API 中提供标准 tools，因此仅迁移完全匹配旧预设的配置。
+  if (
+    name.toLowerCase() === 'longcat' &&
+    endpoint === 'https://api.longcat.chat/openai/v1/chat/completions' &&
+    format === 'chat'
+  ) {
+    endpoint = 'https://api.longcat.chat/openai/v1/responses'
+    format = 'responses'
+    toolProtocol = 'openai-responses'
+  }
   return {
     id: input.id.trim(),
-    name: input.name.trim(),
+    name,
     kind: 'external',
     endpoint,
-    format: input.format,
+    format,
     apiKey: typeof input.apiKey === 'string' ? input.apiKey : '',
+    toolProtocol,
   }
 }
 
@@ -370,13 +404,19 @@ const legacyConfigToCatalog = (config: ChatConfig): ChatCatalog => {
   if (!isExternalApiConfigured(config)) {
     return DEFAULT_CHAT_CATALOG
   }
+  const isLongCat =
+    config.name.toLowerCase() === 'longcat' ||
+    config.endpoint.toLowerCase().includes('longcat.chat')
   const provider: ChatProviderConfig = {
     id: EXTERNAL_PROVIDER_ID,
     name: config.name,
     kind: 'external',
-    endpoint: config.endpoint,
-    format: config.format,
+    endpoint: isLongCat
+      ? 'https://api.longcat.chat/openai/v1/responses'
+      : config.endpoint,
+    format: isLongCat ? 'responses' : config.format,
     apiKey: config.apiKey.trim(),
+    toolProtocol: isLongCat ? 'openai-responses' : 'none',
   }
   const model: ChatModelConfig = {
     id: makeExternalModelId(provider.id, config.model),
@@ -487,6 +527,7 @@ const resolveDeepSeekTarget = (
       supportsThinking: model.capabilities.thinking,
     },
     capabilities: model.capabilities,
+    supportsSearch: true,
     ready: enabled,
   }
 }
@@ -521,6 +562,7 @@ export const resolveChatTarget = (
     apiKey: provider.apiKey,
     supportsThinking: model.capabilities.thinking,
     providerId: provider.id,
+    toolProtocol: provider.toolProtocol,
   }
   return {
     target: { providerId: provider.id, modelId: model.id },
@@ -532,6 +574,10 @@ export const resolveChatTarget = (
     apiModelId: model.apiModelId,
     apiConfig,
     capabilities: model.capabilities,
+    supportsSearch:
+      (provider.toolProtocol === 'openai-responses' && provider.format === 'responses') ||
+      (provider.toolProtocol === 'openai-chat' && provider.format === 'chat') ||
+      (provider.toolProtocol === 'anthropic-messages' && provider.format === 'messages'),
     ready: isExternalApiReady(apiConfig),
   }
 }

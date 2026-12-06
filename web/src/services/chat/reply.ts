@@ -132,6 +132,16 @@ export const applyEvent = (
         stopDetails: event.delta.stop_details,
         usage: event.usage ?? next.usage,
       }
+    case 'external_search_status':
+      return {
+        ...next,
+        externalSearch: {
+          status: event.status,
+          query: event.query,
+          results: event.results,
+          ...(event.error ? { error: event.error } : {}),
+        },
+      }
     default:
       return next
   }

@@ -77,25 +77,35 @@ const toolFragment = (tool: ServerToolUseBlock, result: ReplyBlock | undefined):
   }
   // 成功结果的 URL / 标题用于展示，加密页面签名原样保存供后续请求恢复上下文。
   if (input.action === 'read_link') {
-    return result?.type === 'web_fetch_tool_result' &&
-      result.kind === 'read_link' &&
-      result.content.type === 'web_fetch_result' &&
-      result.signature?.trim()
-      ? [
-          {
-            type: 'READ_LINK',
-            results: [
-              {
-                ...(result.content.url || input.url
-                  ? { url: result.content.url || input.url }
-                  : {}),
-                title: result.content.content.title,
-                signature: result.signature,
-              },
-            ],
-          },
-        ]
-      : []
+    if (
+      result?.type !== 'web_fetch_tool_result' ||
+      result.kind !== 'read_link' ||
+      result.content.type !== 'web_fetch_result'
+    ) {
+      return []
+    }
+    const url = result.content.url || input.url
+    if (result.signature?.trim()) {
+      return [
+        {
+          type: 'READ_LINK',
+          results: [{ ...(url ? { url } : {}), title: result.content.content.title, signature: result.signature }],
+        },
+      ]
+    }
+    // 客户端 read_url 没有 DeepSeek 加密签名，归档为普通打开页面步骤，
+    // 保留 URL、标题和正文摘要供导入后展示。
+    return [
+      {
+        type: 'TOOL_OPEN',
+        status: 'FINISHED',
+        url,
+        title: result.content.content.title,
+        snippet: result.content.content.source.data.slice(0, 500),
+        site_name: null,
+        published_at: null,
+      },
+    ]
   }
   const content = result?.type === 'web_fetch_tool_result' ? result.content : undefined
   const page = content?.type === 'web_fetch_result' ? content : undefined

@@ -97,7 +97,7 @@ const BRIDGE_METHODS: string[] = [
   'statusInset', 'buttonNavigationInset', 'systemFontScale',
   'openAppPermissions', 'getMusicVolume', 'openSourcePage',
   'readApiKey', 'writeApiKey', 'readChatConfig', 'writeChatConfig',
-  'beginChatRequest', 'cancelChatRequest', 'testExternalApi', 'showChatTargetMenu',
+  'beginChatRequest', 'cancelChatRequest', 'testExternalApi', 'fetchWebPage', 'showChatTargetMenu',
   'readAccountProfile', 'writeAccountProfile',
   'setDarkBars', 'setHandlesBack', 'setBackPreviewEnabled',
   'setPickerKind',

@@ -1,7 +1,13 @@
 import { android } from '../../app/android.js'
 import { translate, type TranslationMessage } from '../../i18n/index.js'
 import { CHAT_API_PATHS, type ChatConfig } from './chatConfig.js'
-import { openAIRequest, readOpenAIFrame } from './openaiChat.js'
+import {
+  openAIRequest,
+  readOpenAIFrame,
+  type ClientToolExecution,
+  type ClientToolExecutor,
+  type ResponsesToolCall,
+} from './openaiChat.js'
 import { readMessageEvent } from './parseEvent.js'
 import { readServerSentEvents } from './sse.js'
 import type {
@@ -11,7 +17,10 @@ import type {
   FilePurpose,
   MessageStreamEvent,
   MessageUsage,
+  ServerToolUseBlock,
   StopReason,
+  WebFetchToolResultBlock,
+  WebSearchToolResultBlock,
 } from './types.js'
 
 /** 构建期 API 地址，默认 https://api.deepseek.com；本地开发支持开发服务器代理 */
@@ -366,9 +375,21 @@ export const streamChatMessage = (
   config: ChatConfig,
   apiKey: string,
   body: CreateMessageRequest,
-  signal: AbortSignal
+  signal: AbortSignal,
+  toolExecutor?: ClientToolExecutor
 ) => {
   if (config.endpoint) {
+    if (toolExecutor && body.search) {
+      if (config.format === 'responses' && config.toolProtocol === 'openai-responses') {
+        return streamResponsesWithTools(config, body, signal, toolExecutor)
+      }
+      if (config.format === 'chat' && config.toolProtocol === 'openai-chat') {
+        return streamChatWithTools(config, body, signal, toolExecutor)
+      }
+      if (config.format === 'messages' && config.toolProtocol === 'anthropic-messages') {
+        return streamAnthropicWithTools(config, body, signal, toolExecutor)
+      }
+    }
     return streamCompatibleMessage(config, body, signal, false)
   }
   if (config.format === 'messages') {
@@ -377,6 +398,720 @@ export const streamChatMessage = (
   const endpoint = `${API_ORIGIN}${CHAT_API_PATHS[config.format]}`
   return streamCompatibleMessage({ ...config, endpoint, apiKey }, body, signal, true)
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value)
+const isString = (value: unknown): value is string => typeof value === 'string'
+const asString = (value: unknown) => (typeof value === 'string' ? value : undefined)
+const record = (value: unknown): Record<string, unknown> =>
+  isRecord(value) ? value : {}
+
+const WEB_SEARCH_TOOL = {
+  type: 'function',
+  name: 'web_search',
+  description:
+    'Search the public web for current information. Return a short query; the app will execute the search and provide results.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: 'The search query' },
+      count: { type: 'integer', minimum: 1, maximum: 5 },
+    },
+    required: ['query'],
+    additionalProperties: false,
+  },
+}
+
+const WEB_READ_URL_TOOL = {
+  type: 'function',
+  name: 'read_url',
+  description:
+    'Read the text of one public HTTP/HTTPS page. The app executes the fetch and provides the page text.',
+  parameters: {
+    type: 'object',
+    properties: { url: { type: 'string', description: 'Public HTTP or HTTPS URL' } },
+    required: ['url'],
+    additionalProperties: false,
+  },
+}
+
+const MAX_TOOL_ROUNDS = 20
+const MAX_TOOL_CALLS_PER_ROUND = 10
+
+type TextPart = { type: 'text' | 'thinking'; text: string }
+
+function* partsToEvents(parts: TextPart[], startIndex = 0): Generator<MessageStreamEvent> {
+  let index = startIndex
+  for (const part of parts) {
+    yield {
+      type: 'content_block_start',
+      index,
+      content_block:
+        part.type === 'text'
+          ? { type: 'text', text: '' }
+          : { type: 'thinking', thinking: '', signature: '' },
+    }
+    yield {
+      type: 'content_block_delta',
+      index,
+      delta:
+        part.type === 'text'
+          ? { type: 'text_delta', text: part.text }
+          : { type: 'thinking_delta', thinking: part.text },
+    }
+    yield { type: 'content_block_stop', index }
+    index += 1
+  }
+}
+
+const parseToolQuery = (call: ResponsesToolCall): string => {
+  try {
+    const value = JSON.parse(call.arguments) as { query?: unknown }
+    return typeof value.query === 'string' ? value.query.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+const parseToolUrl = (call: ResponsesToolCall): string => {
+  try {
+    const value = JSON.parse(call.arguments) as { url?: unknown }
+    return typeof value.url === 'string' ? value.url.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+const toolTarget = (call: ResponsesToolCall): string =>
+  call.name === 'read_url' ? parseToolUrl(call) : parseToolQuery(call)
+
+const executionTarget = (execution: ClientToolExecution): string =>
+  execution.query || execution.page?.url || ''
+
+const mergeToolCall = (
+  calls: Map<string, ResponsesToolCall>,
+  next: { itemId: string; callId: string; name: string; arguments: string }
+) => {
+  const key = next.itemId || next.callId || `tool-${calls.size}`
+  const current = calls.get(key) ?? { itemId: '', callId: '', name: '', arguments: '' }
+  calls.set(key, {
+    itemId: next.itemId || current.itemId,
+    callId: next.callId || current.callId,
+    name: next.name || current.name,
+    arguments: next.arguments || current.arguments,
+  })
+}
+
+const mergeToolFrame = (
+  calls: Map<string, ResponsesToolCall>,
+  frame: NonNullable<ReturnType<typeof readOpenAIFrame>['tool']>
+) => {
+  if (frame.event === 'delta') {
+    const key = frame.itemId
+    const current = calls.get(key) ?? {
+      itemId: frame.itemId,
+      callId: '',
+      name: '',
+      arguments: '',
+    }
+    current.arguments += frame.delta
+    calls.set(key, current)
+    return
+  }
+  mergeToolCall(calls, frame)
+}
+
+const toToolResultBlock = (
+  execution: ClientToolExecution,
+  id: string
+): WebSearchToolResultBlock | WebFetchToolResultBlock => {
+  if (execution.call.name === 'read_url') {
+    if (!execution.page) {
+      return {
+        type: 'web_fetch_tool_result',
+        tool_use_id: id,
+        kind: 'read_link',
+        content: { type: 'web_fetch_tool_result_error', error_code: 'unavailable' },
+      }
+    }
+    return {
+      type: 'web_fetch_tool_result',
+      tool_use_id: id,
+      kind: 'read_link',
+      content: {
+        type: 'web_fetch_result',
+        url: execution.page.url,
+        content: {
+          type: 'document',
+          source: { type: 'text', media_type: 'text/plain', data: execution.page.text },
+          title: execution.page.title,
+        },
+        published_at: null,
+      },
+    }
+  }
+  return {
+    type: 'web_search_tool_result',
+    tool_use_id: id,
+    kind: 'search',
+    content:
+      execution.results.length > 0
+        ? execution.results.map((result) => ({
+            type: 'web_search_result',
+            title: result.title,
+            url: result.url,
+            snippet: result.summary || result.snippet,
+            site_icon: result.siteIcon,
+            site_name: result.siteName,
+            encrypted_content: '',
+            page_age: result.publishedAt,
+          }))
+        : [{ type: 'web_search_tool_result_error', error_code: 'unavailable' }],
+  }
+}
+
+const toToolUseBlock = (execution: ClientToolExecution, id: string): ServerToolUseBlock => {
+  if (execution.call.name === 'read_url') {
+    return {
+      type: 'server_tool_use',
+      id,
+      name: 'deepseek_read_url',
+      input: { action: 'read_link', url: parseToolUrl(execution.call) },
+      caller: { type: 'direct' },
+      kind: 'read_link',
+    }
+  }
+  return {
+    type: 'server_tool_use',
+    id,
+    name: 'deepseek_web_search',
+    input: {
+      action: 'search',
+      query: execution.query,
+      queries: execution.query ? [execution.query] : [],
+    },
+    caller: { type: 'direct' },
+    kind: 'search',
+  }
+}
+
+async function* streamResponsesWithTools(
+  config: ChatConfig,
+  body: CreateMessageRequest,
+  signal: AbortSignal,
+  executeTools: ClientToolExecutor
+): AsyncGenerator<MessageStreamEvent> {
+  const endpoint = config.endpoint
+  const initial = openAIRequest('responses', body, false, config.supportsThinking) as Record<
+    string,
+    unknown
+  >
+  const inputItems: unknown[] = Array.isArray(initial.input) ? [...initial.input] : []
+  let round = 1
+
+  const send = async (payload: Record<string, unknown>) => {
+    const serialized = JSON.stringify(payload)
+    if (android) {
+      const native = openAndroidChat(android, config, serialized, signal)
+      return { response: await native.response, close: native.close }
+    }
+    const response = await request(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+      },
+      body: serialized,
+      credentials: 'omit',
+      redirect: 'error',
+      signal,
+    })
+    return { response, close: () => {} }
+  }
+
+  while (round <= MAX_TOOL_ROUNDS + 1) {
+    const payload: Record<string, unknown> = {
+      ...initial,
+      input: inputItems,
+      tools: [WEB_SEARCH_TOOL, WEB_READ_URL_TOOL],
+      tool_choice: 'auto',
+      parallel_tool_calls: true,
+    }
+    const { response, close } = await send(payload)
+    const parts: TextPart[] = []
+    const calls = new Map<string, ResponsesToolCall>()
+    let complete = false
+    try {
+      if (!response.ok) {
+        throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
+      }
+      for await (const packet of readStreamPayloads(response, signal)) {
+        if (packet.done) {
+          break
+        }
+        const frame = readOpenAIFrame('responses', packet.payload)
+        if (frame.error) {
+          throw new ApiError('stream', frame.error.message, undefined, frame.error.code)
+        }
+        if (packet.eventName === 'error') {
+          throw new ApiError('stream', packet.data)
+        }
+        if (frame.tool) {
+          mergeToolFrame(calls, frame.tool)
+        }
+        for (const call of frame.toolCalls ?? []) {
+          mergeToolCall(calls, call)
+        }
+        if (frame.thinking) {
+          const last = parts.at(-1)
+          if (last?.type === 'thinking') {
+            last.text += frame.thinking
+          } else {
+            parts.push({ type: 'thinking', text: frame.thinking })
+          }
+        }
+        if (frame.text) {
+          const last = parts.at(-1)
+          if (last?.type === 'text') {
+            last.text += frame.text
+          } else {
+            parts.push({ type: 'text', text: frame.text })
+          }
+        }
+        if (frame.done) {
+          complete = true
+          break
+        }
+      }
+    } finally {
+      close()
+    }
+    if (!complete) {
+      throw new ApiError('interrupted', '')
+    }
+
+    const toolCalls = [...calls.values()]
+    if (toolCalls.length === 0) {
+      yield* partsToEvents(parts)
+      yield {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+      }
+      yield { type: 'message_stop' }
+      return
+    }
+
+    // 工具轮中只保留模型的思考过程，不把可能包含工具意图的正文展示出来。
+    yield* partsToEvents(parts.filter((part) => part.type === 'thinking'))
+
+    if (round > MAX_TOOL_ROUNDS) {
+      throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
+    }
+
+    const executable = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND)
+    const skipped = toolCalls.slice(MAX_TOOL_CALLS_PER_ROUND)
+    yield {
+      type: 'external_search_status',
+      status: 'searching',
+      query: toolCalls.map(toolTarget).filter(Boolean).join('、'),
+      results: [],
+    }
+
+    let executions: ClientToolExecution[]
+    try {
+      const executed = await executeTools(executable, round)
+      const skippedExecutions = skipped.map((call) => ({
+        call,
+        query: parseToolQuery(call),
+        results: [],
+        output: JSON.stringify({ error: 'Too many tool calls in one round' }),
+        error: 'Too many tool calls in one round',
+      }))
+      executions = [...executed, ...skippedExecutions]
+    } catch (error) {
+      yield {
+        type: 'external_search_status',
+        status: 'error',
+        query: toolCalls.map(toolTarget).filter(Boolean).join('、'),
+        results: [],
+        error: error instanceof Error ? error.message : String(error),
+      }
+      throw error
+    }
+
+    for (let index = 0; index < executions.length; index += 1) {
+      const execution = executions[index]
+      if (execution.call.name !== 'web_search' && execution.call.name !== 'read_url') {
+        continue
+      }
+      const blockId = `client-search-${round}-${index}`
+      const useIndex = 1_000_000 + round * 100 + index * 2
+      const resultIndex = useIndex + 1
+      yield {
+        type: 'content_block_start',
+        index: useIndex,
+        content_block: toToolUseBlock(execution, blockId),
+      }
+      yield { type: 'content_block_stop', index: useIndex }
+      yield {
+        type: 'content_block_start',
+        index: resultIndex,
+        content_block: toToolResultBlock(execution, blockId),
+      }
+      yield { type: 'content_block_stop', index: resultIndex }
+    }
+
+    const failed = executions.every((execution) => execution.error !== undefined)
+    yield {
+      type: 'external_search_status',
+      status: failed ? 'error' : 'done',
+      query: executions.map(executionTarget).filter(Boolean).join('、'),
+      results: [],
+      ...(failed ? { error: executions[0]?.error ?? 'Web search failed' } : {}),
+    }
+
+    for (const call of toolCalls) {
+      inputItems.push({
+        type: 'function_call',
+        id: call.itemId || undefined,
+        call_id: call.callId,
+        name: call.name,
+        arguments: call.arguments,
+      })
+    }
+    for (const execution of executions) {
+      inputItems.push({
+        type: 'function_call_output',
+        call_id: execution.call.callId,
+        output: execution.output,
+      })
+    }
+    round += 1
+  }
+  throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
+}
+
+async function* streamChatWithTools(
+  config: ChatConfig,
+  body: CreateMessageRequest,
+  signal: AbortSignal,
+  executeTools: ClientToolExecutor
+): AsyncGenerator<MessageStreamEvent> {
+  const endpoint = config.endpoint
+  const initial = openAIRequest('chat', body, false, config.supportsThinking) as Record<string, unknown>
+  const messages: unknown[] = Array.isArray(initial.messages) ? [...initial.messages] : []
+  const searchTool = {
+    type: 'function',
+    function: {
+      name: 'web_search',
+      description: 'Search the public web for current information. The app executes the search.',
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string' }, count: { type: 'integer', minimum: 1, maximum: 5 } },
+        required: ['query'],
+        additionalProperties: false,
+      },
+    },
+  }
+  const readUrlTool = {
+    type: 'function',
+    function: {
+      name: 'read_url',
+      description: 'Read one public HTTP/HTTPS page. The app executes the fetch and provides the page text.',
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string' } },
+        required: ['url'],
+        additionalProperties: false,
+      },
+    },
+  }
+  let round = 1
+  const send = async (payload: Record<string, unknown>) => {
+    const serialized = JSON.stringify(payload)
+    if (android) {
+      const native = openAndroidChat(android, config, serialized, signal)
+      return { response: await native.response, close: native.close }
+    }
+    const response = await request(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+      },
+      body: serialized,
+      credentials: 'omit',
+      redirect: 'error',
+      signal,
+    })
+    return { response, close: () => {} }
+  }
+  while (round <= MAX_TOOL_ROUNDS + 1) {
+    const payload = { ...initial, messages, tools: [searchTool, readUrlTool], tool_choice: 'auto', parallel_tool_calls: true }
+    const { response, close } = await send(payload)
+    const parts: TextPart[] = []
+    const calls = new Map<number, ResponsesToolCall>()
+    let stop: StopReason | undefined
+    let complete = false
+    try {
+      if (!response.ok) throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
+      for await (const packet of readStreamPayloads(response, signal)) {
+        if (packet.done) { complete = true; break }
+        const frame = readOpenAIFrame('chat', packet.payload)
+        if (frame.error) throw new ApiError('stream', frame.error.message, undefined, frame.error.code)
+        if (packet.eventName === 'error') throw new ApiError('stream', packet.data)
+        for (const delta of frame.toolDeltas ?? []) {
+          const call = calls.get(delta.index) ?? { itemId: `chat-${delta.index}`, callId: '', name: '', arguments: '' }
+          if (delta.id) { call.itemId = delta.id; call.callId = delta.id }
+          if (delta.name) call.name = delta.name
+          if (delta.arguments) call.arguments += delta.arguments
+          calls.set(delta.index, call)
+        }
+        if (frame.thinking) {
+          const last = parts.at(-1)
+          if (last?.type === 'thinking') last.text += frame.thinking
+          else parts.push({ type: 'thinking', text: frame.thinking })
+        }
+        if (frame.text) {
+          const last = parts.at(-1)
+          if (last?.type === 'text') last.text += frame.text
+          else parts.push({ type: 'text', text: frame.text })
+        }
+        stop = frame.stop ?? stop
+      }
+    } finally { close() }
+    if (!complete) throw new ApiError('interrupted', '')
+const toolCalls = [...calls.values()]
+    if (toolCalls.length === 0) {
+      yield* partsToEvents(parts)
+      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null } }
+      yield { type: 'message_stop' }
+      return
+    }
+    yield* partsToEvents(parts.filter((part) => part.type === 'thinking'))
+    if (round > MAX_TOOL_ROUNDS) throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
+    const executable = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND)
+    const skipped = toolCalls.slice(MAX_TOOL_CALLS_PER_ROUND)
+    yield { type: 'external_search_status', status: 'searching', query: toolCalls.map(toolTarget).filter(Boolean).join('、'), results: [] }
+    let executions: ClientToolExecution[]
+    try {
+      const executed = await executeTools(executable, round)
+      executions = executed.concat(skipped.map((call) => ({
+        call,
+        query: parseToolQuery(call),
+        results: [],
+        output: JSON.stringify({ error: 'Too many tool calls in one round' }),
+        error: 'Too many tool calls in one round',
+      })))
+    } catch (error) {
+      yield { type: 'external_search_status', status: 'error', query: toolCalls.map(toolTarget).filter(Boolean).join('、'), results: [], error: error instanceof Error ? error.message : String(error) }
+      throw error
+    }
+    for (let index = 0; index < executions.length; index += 1) {
+      const execution = executions[index]
+      if (execution.call.name !== 'web_search' && execution.call.name !== 'read_url') continue
+      const blockId = `client-search-${round}-${index}`
+      const useIndex = 2_000_000 + round * 100 + index * 2
+      const resultIndex = useIndex + 1
+      yield { type: 'content_block_start', index: useIndex, content_block: toToolUseBlock(execution, blockId) }
+      yield { type: 'content_block_stop', index: useIndex }
+      yield { type: 'content_block_start', index: resultIndex, content_block: toToolResultBlock(execution, blockId) }
+      yield { type: 'content_block_stop', index: resultIndex }
+    }
+    const failed = executions.every((execution) => execution.error !== undefined)
+    yield { type: 'external_search_status', status: failed ? 'error' : 'done', query: executions.map(executionTarget).filter(Boolean).join('、'), results: [], ...(failed ? { error: executions[0]?.error ?? 'Web search failed' } : {}) }
+    messages.push({
+      role: 'assistant', content: null,
+      tool_calls: toolCalls.map((call, index) => ({ id: call.callId || `call-${round}-${index}`, type: 'function', function: { name: call.name, arguments: call.arguments } })),
+    })
+    for (const execution of executions) messages.push({ role: 'tool', tool_call_id: execution.call.callId, content: execution.output })
+    round += 1
+  }
+  throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
+}
+
+async function* streamAnthropicWithTools(
+  config: ChatConfig,
+  body: CreateMessageRequest,
+  signal: AbortSignal,
+  executeTools: ClientToolExecutor
+): AsyncGenerator<MessageStreamEvent> {
+  const ANTHROPIC_SEARCH_TOOL = {
+    name: 'web_search',
+    description: 'Search the public web for current information. The app executes the search.',
+    input_schema: {
+      type: 'object',
+      properties: { query: { type: 'string' }, count: { type: 'integer', minimum: 1, maximum: 5 } },
+      required: ['query'],
+    },
+  }
+  const ANTHROPIC_READ_URL_TOOL = {
+    name: 'read_url',
+    description: 'Read one public HTTP/HTTPS page. The app executes the fetch and provides the page text.',
+    input_schema: {
+      type: 'object',
+      properties: { url: { type: 'string' } },
+      required: ['url'],
+    },
+  }
+  const endpoint = config.endpoint
+  const messages: unknown[] = []
+  for (const message of body.messages) {
+    if (message.role === 'latest_reminder') continue
+    if (message.role === 'assistant') {
+      const content = message.content.filter((block) => block.type === 'text')
+      if (content.length) messages.push({ ...message, content })
+    } else {
+      messages.push(message)
+    }
+  }
+  let round = 1
+  const send = async (payload: Record<string, unknown>) => {
+    const serialized = JSON.stringify(payload)
+    if (android) {
+      const native = openAndroidChat(android, config, serialized, signal)
+      return { response: await native.response, close: native.close }
+    }
+    const response = await request(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+        'anthropic-version': '2023-06-01',
+        ...(config.apiKey ? { 'x-api-key': config.apiKey } : {}),
+        ...(new URL(endpoint).hostname === 'api.anthropic.com'
+          ? { 'anthropic-dangerous-direct-browser-access': 'true' }
+          : {}),
+      },
+      body: serialized,
+      credentials: 'omit',
+      redirect: 'error',
+      signal,
+    })
+    return { response, close: () => {} }
+  }
+  while (round <= MAX_TOOL_ROUNDS + 1) {
+    const payload = {
+      model: body.model,
+      system: body.system || undefined,
+      max_tokens: body.max_tokens,
+      messages,
+      tools: [ANTHROPIC_SEARCH_TOOL, ANTHROPIC_READ_URL_TOOL],
+      tool_choice: { type: 'auto' },
+      stream: true,
+    }
+    const { response, close } = await send(payload)
+    const parts: TextPart[] = []
+    const calls = new Map<number, ResponsesToolCall>()
+    let stop: StopReason | undefined
+    let complete = false
+    try {
+      if (!response.ok) throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
+      for await (const packet of readStreamPayloads(response, signal)) {
+        if (packet.done) break
+        const event = record(packet.payload)
+        if (event.type === 'error') {
+          const detail = record(event.error)
+          throw new ApiError('stream', asString(detail.message) ?? packet.data)
+        }
+        if (event.type === 'content_block_start') {
+          const block = record(event.content_block)
+          const index = typeof event.index === 'number' ? event.index : 0
+          if (block.type === 'tool_use') {
+            calls.set(index, {
+              itemId: asString(block.id) ?? `anthropic-${index}`,
+              callId: asString(block.id) ?? `call-${round}-${index}`,
+              name: asString(block.name) ?? '',
+              arguments: isRecord(block.input) ? JSON.stringify(block.input) : '',
+            })
+          }
+        } else if (event.type === 'content_block_delta') {
+          const delta = record(event.delta)
+          const index = typeof event.index === 'number' ? event.index : 0
+          if (delta.type === 'text_delta' && isString(delta.text)) {
+            const last = parts.at(-1)
+            if (last?.type === 'text') last.text += delta.text
+            else parts.push({ type: 'text', text: delta.text })
+          } else if (delta.type === 'thinking_delta' && isString(delta.thinking)) {
+            const last = parts.at(-1)
+            if (last?.type === 'thinking') last.text += delta.thinking
+            else parts.push({ type: 'thinking', text: delta.thinking })
+          } else if (delta.type === 'input_json_delta' && isString(delta.partial_json)) {
+            const call = calls.get(index)
+            if (call) call.arguments += delta.partial_json
+          }
+        } else if (event.type === 'message_delta') {
+          const delta = record(event.delta)
+          const reason = asString(delta.stop_reason)
+          stop = reason === 'tool_use' ? 'tool_use' : reason === 'max_tokens' ? 'max_tokens' : 'end_turn'
+        } else if (event.type === 'message_stop') {
+          complete = true
+          break
+        }
+      }
+    } finally { close() }
+    if (!complete) throw new ApiError('interrupted', '')
+    const toolCalls = [...calls.values()].filter((call) => call.name === 'web_search')
+    if (toolCalls.length === 0) {
+      yield* partsToEvents(parts)
+      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null } }
+      yield { type: 'message_stop' }
+      return
+    }
+    yield* partsToEvents(parts.filter((part) => part.type === 'thinking'))
+    if (round > MAX_TOOL_ROUNDS) throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
+    const executable = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND)
+    const skipped = toolCalls.slice(MAX_TOOL_CALLS_PER_ROUND)
+    yield { type: 'external_search_status', status: 'searching', query: toolCalls.map(toolTarget).filter(Boolean).join('、'), results: [] }
+    let executions: ClientToolExecution[]
+    try {
+      const executed = await executeTools(executable, round)
+      executions = executed.concat(skipped.map((call) => ({
+        call,
+        query: parseToolQuery(call),
+        results: [],
+        output: JSON.stringify({ error: 'Too many tool calls in one round' }),
+        error: 'Too many tool calls in one round',
+      })))
+    } catch (error) {
+      yield { type: 'external_search_status', status: 'error', query: toolCalls.map(toolTarget).filter(Boolean).join('、'), results: [], error: error instanceof Error ? error.message : String(error) }
+      throw error
+    }
+    for (let index = 0; index < executions.length; index += 1) {
+      const execution = executions[index]
+      const blockId = `client-search-${round}-${index}`
+      const useIndex = 3_000_000 + round * 100 + index * 2
+      yield { type: 'content_block_start', index: useIndex, content_block: toToolUseBlock(execution, blockId) }
+      yield { type: 'content_block_stop', index: useIndex }
+      yield { type: 'content_block_start', index: useIndex + 1, content_block: toToolResultBlock(execution, blockId) }
+      yield { type: 'content_block_stop', index: useIndex + 1 }
+    }
+    const failed = executions.every((execution) => execution.error !== undefined)
+    yield { type: 'external_search_status', status: failed ? 'error' : 'done', query: executions.map(executionTarget).filter(Boolean).join('、'), results: [], ...(failed ? { error: executions[0]?.error ?? 'Web search failed' } : {}) }
+    messages.push({
+      role: 'assistant',
+      content: toolCalls.map((call, index) => ({
+        type: 'tool_use',
+        id: call.callId || `call-${round}-${index}`,
+        name: call.name,
+        input: (() => { try { return JSON.parse(call.arguments) } catch { return {} } })(),
+      })),
+    })
+    messages.push({
+      role: 'user',
+      content: executions.map((execution) => ({
+        type: 'tool_result',
+        tool_use_id: execution.call.callId,
+        content: execution.output,
+      })),
+    })
+    round += 1
+  }
+  throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
+}
+
 
 async function* streamCompatibleMessage(
   config: ChatConfig,

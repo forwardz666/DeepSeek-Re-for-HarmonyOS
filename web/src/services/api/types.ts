@@ -188,6 +188,8 @@ export type CreateMessageRequest = {
   system: string
   messages: MessageParam[]
   thinking: { type: 'enabled' | 'disabled' }
+  /** 是否开启联网搜索；外部 Provider 用于启用客户端 web_search 工具。 */
+  search?: boolean
   tools?: (DeepseekWebSearchTool | DeepseekReadUrlTool)[]
   safety_check?: { level: 'high' }
   title?: { enabled: boolean }
@@ -243,6 +245,13 @@ export type MessageStreamEvent =
     }
   | { type: 'message_stop' }
   | { type: 'ping' }
+  | {
+      type: 'external_search_status'
+      status: 'searching' | 'done' | 'error'
+      query: string
+      results: WebSearchApiResult[]
+      error?: string
+    }
 
 /**
  * POST /anthropic/v1/files 的 purpose：PDF 与 Word、PPT 需要服务端做版面解析；

@@ -10,6 +10,8 @@ import {
   makeExternalModelId,
   parseChatEndpoint,
   type ChatApiFormat,
+  type ChatConfig,
+  type ExternalToolProtocol,
   type ChatCatalog,
   type ChatModelConfig,
   type ChatTarget,
@@ -25,6 +27,7 @@ import {
 } from '../../services/settings.js'
 import { useApiKeyForm } from './useApiKeyForm.js'
 import { showToast } from '../base/toastState.js'
+import { streamChatMessage } from '../../services/api/client.js'
 import styles from './ExternalApiSettings.module.css'
 
 type TestEvent = {
@@ -54,6 +57,7 @@ type EditableProvider = {
   endpoint: string
   format: ChatApiFormat
   apiKey: string
+  toolProtocol: ExternalToolProtocol
   models: EditableModel[]
 }
 
@@ -61,6 +65,8 @@ type ProviderTestState = {
   busy: boolean
   status?: { error: boolean; text: string }
   candidates: string[]
+  toolBusy?: boolean
+  toolStatus?: { error: boolean; text: string }
 }
 
 let draftSequence = 0
@@ -93,6 +99,7 @@ const providerToEditable = (provider: ChatProviderConfig, models: ChatModelConfi
   endpoint: provider.endpoint,
   format: provider.format,
   apiKey: provider.apiKey,
+  toolProtocol: provider.toolProtocol,
   models: models.filter((model) => model.providerId === provider.id).map(modelToEditable),
 })
 
@@ -103,6 +110,7 @@ const emptyProvider = (): EditableProvider => ({
   endpoint: '',
   format: 'chat',
   apiKey: '',
+  toolProtocol: 'none',
   models: [emptyModel()],
 })
 
@@ -356,6 +364,105 @@ export const ExternalApiSettings = () => {
           },
         },
       }))
+    }
+  }
+
+  const testProviderTools = async (provider: EditableProvider) => {
+    const model = provider.models.find((item) => item.enabled) ?? provider.models[0]
+    const supported =
+      (provider.format === 'responses' && provider.toolProtocol === 'openai-responses') ||
+      (provider.format === 'chat' && provider.toolProtocol === 'openai-chat') ||
+      (provider.format === 'messages' && provider.toolProtocol === 'anthropic-messages')
+    if (!supported || !model || !provider.apiKey.trim()) {
+      setTests((previous) => ({
+        ...previous,
+        [provider.key]: {
+          ...(previous[provider.key] ?? { busy: false, candidates: [] }),
+          toolBusy: false,
+          toolStatus: {
+            error: true,
+            text: tr('当前接口格式、工具协议或 API Key 不完整。', 'The API format, tool protocol or API key is incomplete.'),
+          },
+        },
+      }))
+      return
+    }
+    setTests((previous) => ({
+      ...previous,
+      [provider.key]: {
+        ...(previous[provider.key] ?? { busy: false, candidates: [] }),
+        toolBusy: true,
+        toolStatus: { error: false, text: tr('正在测试工具调用…', 'Testing tool calls…') },
+      },
+    }))
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 25000)
+    const config: ChatConfig = {
+      version: 1,
+      name: provider.name,
+      model: model.apiModelId,
+      endpoint: provider.endpoint,
+      format: provider.format,
+      apiKey: provider.apiKey.trim(),
+      supportsThinking: model.supportsThinking,
+      providerId: provider.id,
+      toolProtocol: provider.toolProtocol,
+    }
+    let detected = false
+    try {
+      const events = streamChatMessage(
+        config,
+        provider.apiKey.trim(),
+        {
+          model: model.apiModelId,
+          max_tokens: 64,
+          system: 'You must call the web_search tool at least once before answering.',
+          messages: [{ role: 'user', content: 'Search the web for example.com and report the result.' }],
+          thinking: { type: 'disabled' },
+          search: true,
+        } as never,
+        controller.signal,
+        async () => []
+      )
+      for await (const event of events) {
+        if (event.type === 'external_search_status' && event.status === 'searching') {
+          detected = true
+          break
+        }
+      }
+      setTests((previous) => ({
+        ...previous,
+        [provider.key]: {
+          ...(previous[provider.key] ?? { busy: false, candidates: [] }),
+          toolBusy: false,
+          toolStatus: {
+            error: !detected,
+            text: detected
+              ? tr('工具调用成功：模型已发起 web_search。', 'Tool support confirmed: model called web_search.')
+              : tr('模型没有发起标准 web_search 工具调用。', 'The model did not issue a standard web_search tool call.'),
+          },
+        },
+      }))
+    } catch (error) {
+      setTests((previous) => ({
+        ...previous,
+        [provider.key]: {
+          ...(previous[provider.key] ?? { busy: false, candidates: [] }),
+          toolBusy: false,
+          toolStatus: {
+            error: true,
+            text: controller.signal.aborted
+              ? tr('工具测试超时。', 'Tool test timed out.')
+              : tr(
+                  `工具测试失败：${error instanceof Error ? error.message : String(error)}`,
+                  `Tool test failed: ${error instanceof Error ? error.message : String(error)}`
+                ),
+          },
+        },
+      }))
+    } finally {
+      window.clearTimeout(timer)
+      controller.abort()
     }
   }
 
@@ -634,6 +741,7 @@ export const ExternalApiSettings = () => {
         endpoint,
         format: provider.format,
         apiKey: provider.apiKey.trim(),
+        toolProtocol: provider.toolProtocol,
       })
       savedEditors.push({ ...provider, id: providerId, name, endpoint, apiKey: provider.apiKey.trim(), models: savedProviderModels })
     }
@@ -1084,12 +1192,35 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                       onChange={(event) =>
                         updateProviderField(provider.key, {
                           format: event.target.value as ChatApiFormat,
+                          toolProtocol: 'none',
                         })
                       }
                     >
                       <option value="chat">OpenAI Chat Completions</option>
                       <option value="responses">OpenAI Responses</option>
                       <option value="messages">Anthropic Messages</option>
+                    </select>
+                  </label>
+                  <label className={styles.field}>
+                    <span>{tr('联网搜索工具协议', 'Web search tool protocol')}</span>
+                    <select
+                      value={provider.toolProtocol}
+                      onChange={(event) =>
+                        updateProviderField(provider.key, {
+                          toolProtocol: event.target.value as ExternalToolProtocol,
+                        })
+                      }
+                    >
+                      <option value="none">{tr('不支持联网搜索', 'Web search not supported')}</option>
+                      {provider.format === 'responses' ? (
+                        <option value="openai-responses">OpenAI Responses</option>
+                      ) : null}
+                      {provider.format === 'chat' ? (
+                        <option value="openai-chat">OpenAI Chat Completions</option>
+                      ) : null}
+                      {provider.format === 'messages' ? (
+                        <option value="anthropic-messages">Anthropic Messages</option>
+                      ) : null}
                     </select>
                   </label>
                   <label className={styles.field}>
@@ -1267,6 +1398,16 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                     </button>
                     <button
                       type="button"
+                      className={styles.smallButton}
+                      disabled={test.toolBusy || test.busy || saving || provider.toolProtocol === 'none'}
+                      onClick={() => void testProviderTools(provider)}
+                    >
+                      {test.toolBusy
+                        ? tr('测试工具中…', 'Testing tools…')
+                        : tr('测试工具调用', 'Test tool calls')}
+                    </button>
+                    <button
+                      type="button"
                       className={styles.smallDanger}
                       onClick={() => removeProvider(provider.key)}
                     >
@@ -1280,6 +1421,15 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                       role="status"
                     >
                       {test.status.text}
+                    </p>
+                  ) : null}
+                  {test.toolStatus ? (
+                    <p
+                      className={styles.status}
+                      data-error={test.toolStatus.error ? '' : undefined}
+                      role="status"
+                    >
+                      {test.toolStatus.text}
                     </p>
                   ) : null}
                 </div>

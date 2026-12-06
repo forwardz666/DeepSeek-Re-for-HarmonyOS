@@ -35,6 +35,8 @@ type AndroidBridge = {
   showChatTargetMenu?: (payload: string) => boolean
   /** GET /models 连接测试，结果经 android-external-api-test 异步回传 */
   testExternalApi?: (url: string, apiKey: string) => string
+  /** 原生 HTTP GET 网页，结果经 android-web-page 异步回传 */
+  fetchWebPage?: (url: string) => string
   readAccountProfile: () => string | null
   writeAccountProfile: (value: string | null) => boolean
   setDarkBars: (dark: boolean) => void
