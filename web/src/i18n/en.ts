@@ -293,6 +293,8 @@ export const en = {
   chatInputPlaceholderChat: 'Enter a message',
   deactivatedThinkTooltip: 'Think before responding to solve reasoning problems',
   externalApiThinkingUnsupported: 'This external endpoint does not declare thinking support',
+  thinkingUnsupportedHint:
+    'If this is a 400 error caused by thinking/reasoning parameters, turn off that model’s thinking toggle.',
 
   visionUnsupported: 'This model does not support image input; switch to a vision-capable model first',
   pdfValidating: 'Validating PDF…',

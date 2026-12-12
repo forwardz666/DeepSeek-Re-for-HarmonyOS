@@ -39,7 +39,9 @@ import {
   IconLightOutline16,
   IconLinkOutline16,
   IconRefreshOutline16,
+  IconSearchOutline16,
 } from '../base/icons.js'
+import { useDiag } from '../../services/diagStore.js'
 import { showToast } from '../base/toastState.js'
 import { closeMobileSider } from '../sider/mobileSiderState.js'
 import { BalanceCard } from './BalanceCard.js'
@@ -47,6 +49,7 @@ import { UsagePanel } from './UsagePanel.js'
 import { createSettingsPageMotion } from './androidSettingsMotion.js'
 import { ProfileIcon } from './ProfileAvatar.js'
 import { ExternalApiSettings } from './ExternalApiSettings.js'
+import { DiagPanel } from './DiagPanel.js'
 import { closeSettings, useSettingsDialog } from './settingsDialogState.js'
 import { useImportJob } from './importJobState.js'
 import styles from './AndroidSettings.module.css'
@@ -93,6 +96,7 @@ type Page =
   | 'usage'
   | 'agreements'
   | 'externalApi'
+  | 'diag'
 type Popup = 'locale' | 'theme' | 'voice' | 'asr' | 'logout' | 'delete' | 'import'
 
 const parentPage: Record<Page, Page | null> = {
@@ -109,6 +113,7 @@ const parentPage: Record<Page, Page | null> = {
   usage: 'account',
   agreements: 'root',
   externalApi: 'account',
+  diag: 'root',
 }
 
 const PersonalizationIcon = () => (
@@ -392,6 +397,8 @@ const Settings = ({ start, chatFrame }: { start: Page; chatFrame: RefObject<HTML
     apiKey,
   } = useSettings()
   const tr = (chinese: string, english: string) => (locale === 'zh-CN' ? chinese : english)
+  const diagEntries = useDiag().entries
+  const diagCountLabel = diagEntries.length > 0 ? `${diagEntries.length} 条` : ''
   const currentNewChatTarget = resolveCurrentNewChatTarget()
   const [page, setPage] = useState<Page>(start)
   const [popup, setPopup] = useState<Popup | null>(null)
@@ -450,6 +457,7 @@ const Settings = ({ start, chatFrame }: { start: Page; chatFrame: RefObject<HTML
     usage: t('settingsUsageTitle'),
     agreements: tr('协议与权限', 'Agreements & permissions'),
     externalApi: tr('API 与模型', 'API & models'),
+    diag: tr('开发者诊断', 'Developer diagnostics'),
   }
   const language = tr('语言', 'Language')
   const appearance = tr('外观', 'Appearance')
@@ -695,6 +703,14 @@ const Settings = ({ start, chatFrame }: { start: Page; chatFrame: RefObject<HTML
       <div className={styles.scroll}>
         {screen === 'root' ? (
           <>
+            <Group>
+              <Row
+                label={labels.diag}
+                value={diagCountLabel}
+                icon={<IconSearchOutline16 />}
+                onClick={() => openPage('diag')}
+              />
+            </Group>
             <Group label={tr('账户', 'Account')}>
               <Row
                 label={labels.account}
@@ -796,6 +812,13 @@ const Settings = ({ start, chatFrame }: { start: Page; chatFrame: RefObject<HTML
                 icon={<Info glyph="?" />}
                 onClick={() => openAndroidPage(faqUrl, { showBrowserAction: false })}
               />
+            </Group>
+          </>
+        ) : null}
+        {screen === 'diag' ? (
+          <>
+            <Group>
+              <DiagPanel />
             </Group>
           </>
         ) : null}

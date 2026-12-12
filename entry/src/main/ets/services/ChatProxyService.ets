@@ -28,6 +28,11 @@ interface ChatEvent {
   mime?: string
   bytes?: string
   message?: string
+  /**
+   * 错误对应的 HTTP 状态码（仅 type=error 时有意义）。
+   * 不传时 Web 侧只能按网络错误处理，401/429 会被显示成「网络异常」。
+   */
+  code?: number
 }
 
 interface RequestHeaders {
@@ -153,6 +158,14 @@ export class ChatProxyService {
     })
   }
 
+  /**
+   * 每个网络分块单独投递给 Web。
+   *
+   * 这里刻意不做合并：曾试过 8KB/40ms 合并，结果一次回复的十几个 delta
+   * 被攒成一批送达，界面就是「一口气刷出一整段」，反而失去逐字观感。
+   * 逐块投递时 Web 侧由 useThrottleMarkdownRender 按渲染耗时节流，
+   * 不会因为分块多而掉帧。
+   */
   private emitData(entry: PendingChat, data: ArrayBuffer): void {
     if (entry.cancelled) {
       return
@@ -208,12 +221,26 @@ export class ChatProxyService {
     this.cleanup(entry)
   }
 
-  private fail(entry: PendingChat, message: string = ''): void {
+  /**
+   * 结束请求并上报错误。
+   *
+   * code 为服务端 HTTP 状态码：服务端已应答但状态码非 2xx 时必须带上，
+   * 否则 Web 侧 headersReceived 仍为 false，会把 401/429/400 归类成
+   * 网络错误，用户看到「网络异常」而不是真实原因。
+   */
+  private fail(entry: PendingChat, message: string = '', code: number = 0): void {
     if (entry.cancelled || entry.ended) {
       return
     }
     entry.ended = true
-    this.emitChat(entry, { id: entry.id, type: 'error', message: message })
+    if (!entry.headersSent && code > 0) {
+      this.flushHeaders(entry, code, entry.mime)
+    }
+    const event: ChatEvent = { id: entry.id, type: 'error', message: message }
+    if (code > 0) {
+      event.code = code
+    }
+    this.emitChat(entry, event)
     this.cleanup(entry)
   }
 
@@ -290,7 +317,7 @@ export class ChatProxyService {
         if (!entry.headersSent) {
           this.flushHeaders(entry, status, entry.mime)
         } else if (status < 200 || status >= 300) {
-          this.fail(entry, `HTTP ${status}`)
+          this.fail(entry, `HTTP ${status}`, status)
         }
       })
       .catch((err: BusinessError) => {

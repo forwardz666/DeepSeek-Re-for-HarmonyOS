@@ -72,8 +72,12 @@ export const openAIRequest = (
     return {
       ...common,
       messages: body.system ? [{ role: 'system', content: body.system }, ...messages] : messages,
-      // OpenAI 兼容端点普遍认 max_tokens；LongCat 官方文档也只声明了该字段。
+      // 同时发两个字段：OpenAI 官方与新网关只认 max_completion_tokens，
+      // DeepSeek 兼容端点和多数第三方只认 max_tokens；两类服务商对多出的
+      // 同值字段都安全，因此无需按服务商分支。内置 DeepSeek 走 messages
+      // 协议，不经此函数，不受影响。
       max_tokens: body.max_tokens,
+      max_completion_tokens: body.max_tokens,
       ...(deepSeek || supportsThinking ? { thinking: body.thinking } : {}),
     }
   }
@@ -141,24 +145,51 @@ const record = (value: unknown): Record<string, unknown> =>
 
 const asString = (value: unknown) => (typeof value === 'string' ? value : undefined)
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
 /**
  * 不同 OpenAI 兼容实现可能把思考增量放在字符串字段里，也可能包成
- * { content } / { text } / { thinking }。统一取出文本，避免 LongCat
- * 或后续兼容网关的思考内容被丢弃。
+ * { content } / { text } / { thinking } / { reasoning_content }，或包成
+ * reasoning_details: [{ text }] 数组（Gemini 风格）。统一取出文本，避免
+ * LongCat 或后续兼容网关的思考内容被丢弃。
  */
 const reasoningText = (value: unknown): string | undefined => {
-  const direct = asString(value)
-  if (direct !== undefined) {
-    return direct
+  if (typeof value === 'string') {
+    return value
   }
-  const detail = record(value)
+  if (Array.isArray(value)) {
+    // 兼容 reasoning_details / reasoning_parts 这类数组形态，取第一个有内容的项。
+    for (const item of value) {
+      const text = reasoningText(item)
+      if (text !== undefined) {
+        return text
+      }
+    }
+    return undefined
+  }
+  if (!isRecord(value)) {
+    return undefined
+  }
   return (
-    asString(detail.content) ??
-    asString(detail.text) ??
-    asString(detail.thinking) ??
-    asString(detail.reasoning_content)
+    asString(value.content) ??
+    asString(value.text) ??
+    asString(value.thinking) ??
+    asString(value.reasoning_content) ??
+    asString(value.reasoning) ??
+    // 个别网关把增量包在 { delta: { content } } 里。
+    reasoningText(value.delta)
   )
 }
+
+/** 外部思考字段变体：优先标准字段，再依次尝试 DeepSeek 与第三方兼容写法。 */
+const chatThinkingText = (delta: Record<string, unknown>): string | undefined =>
+  reasoningText(delta.reasoning_content) ??
+  reasoningText(delta.reasoning) ??
+  reasoningText(delta.thinking) ??
+  reasoningText(delta.reasoning_details) ??
+  reasoningText(delta.reasoning_text) ??
+  reasoningText(delta.reasoning_summary)
 
 const openAIUsage = (value: unknown, format: OpenAIFormat): MessageUsage | undefined => {
   const usage = record(value)
@@ -189,8 +220,15 @@ const stopReasons: Record<string, StopReason> = {
 const readChatChunk = (payload: Record<string, unknown>): OpenAIFrame => {
   const choice = record(Array.isArray(payload.choices) ? payload.choices[0] : null)
   const delta = record(choice.delta)
+  // 部分第三方网关在最后一帧用 message 而非 delta 给出正文，或在 delta 上
+  // 挂 text 字段。两者都不取的话界面会「有思考、无正文」。
+  const message = record(choice.message)
   const finish = asString(choice.finish_reason)
-  const rawToolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : []
+  const rawToolCalls = Array.isArray(delta.tool_calls)
+    ? delta.tool_calls
+    : Array.isArray(message.tool_calls)
+      ? message.tool_calls
+      : []
   const toolDeltas = rawToolCalls.flatMap((value, fallbackIndex): ChatToolCallDelta[] => {
     const item = record(value)
     const fn = record(item.function)
@@ -210,14 +248,101 @@ const readChatChunk = (payload: Record<string, unknown>): OpenAIFrame => {
       },
     ]
   })
+  const text =
+    asString(delta.content) ??
+    asString(delta.text) ??
+    asString(delta.refusal) ??
+    asString(message.content) ??
+    asString(message.text)
   return {
-    text: asString(delta.content) ?? asString(delta.refusal),
-    thinking: reasoningText(delta.reasoning_content) ?? reasoningText(delta.reasoning) ?? reasoningText(delta.thinking),
+    text,
+    thinking: chatThinkingText(delta) ?? chatThinkingText(message),
     stop: finish && Object.hasOwn(stopReasons, finish) ? stopReasons[finish] : undefined,
     usage: openAIUsage(payload.usage, 'chat'),
     title: asString(delta.title),
     ...(toolDeltas.length > 0 ? { toolDeltas } : {}),
   }
+}
+
+/** 思考类内容块的 type：取正文时必须排除，否则思考文字会混进正文。 */
+const REASONING_PART_TYPES = new Set([
+  'reasoning',
+  'reasoning_text',
+  'reasoning_summary',
+  'reasoning_summary_text',
+  'summary_text',
+  'thinking',
+  'analysis',
+])
+
+/**
+ * 从 Responses 的 output_item 里取正文文本。
+ *
+ * 标准实现把增量放在 response.output_text.delta 事件里；但不少第三方网关
+ * （DeepSeek 兼容、OpenRouter、部分自建网关）只在 output_item.done 给出
+ * message 的完整内容，形如 { type:'message', content:[{ type:'output_text', text:'…' }] }。
+ *
+ * 必须按 part.type 过滤：LongCat 的 reasoning 项也带 content[].text，
+ * 一视同仁地取会把思考内容当成正文，界面表现为「思考文字出现在正文区域」。
+ */
+const outputItemText = (item: Record<string, unknown>): string | undefined => {
+  // 整个 item 就是思考项时，不产出正文
+  const itemType = asString(item.type)
+  if (itemType !== undefined && REASONING_PART_TYPES.has(itemType)) {
+    return undefined
+  }
+  const content = item.content
+  if (Array.isArray(content)) {
+    const parts: string[] = []
+    for (const part of content) {
+      const recordPart = record(part)
+      const partType = asString(recordPart.type)
+      if (partType !== undefined && REASONING_PART_TYPES.has(partType)) {
+        continue
+      }
+      const text =
+        asString(recordPart.text) ??
+        asString(recordPart.content) ??
+        asString(recordPart.output_text)
+      if (typeof text === 'string') {
+        parts.push(text)
+      }
+    }
+    const joined = parts.join('')
+    return joined === '' ? undefined : joined
+  }
+  // content 不是数组时才退回到 item 上的裸字段
+  const direct = asString(item.text) ?? asString(item.content)
+  return typeof direct === 'string' && direct !== '' ? direct : undefined
+}
+
+/** 从思考类 output_item 里取文本（与 outputItemText 相反：只取思考内容）。 */
+const reasoningItemText = (item: Record<string, unknown>): string | undefined => {
+  const content = item.content
+  if (Array.isArray(content)) {
+    const parts: string[] = []
+    for (const part of content) {
+      const recordPart = record(part)
+      const text =
+        asString(recordPart.text) ??
+        asString(recordPart.content) ??
+        asString(recordPart.reasoning) ??
+        asString(recordPart.reasoning_text)
+      if (typeof text === 'string') {
+        parts.push(text)
+      }
+    }
+    const joined = parts.join('')
+    if (joined !== '') {
+      return joined
+    }
+  }
+  return (
+    asString(item.text) ??
+    asString(item.summary) ??
+    asString(item.reasoning) ??
+    reasoningText(item.summary_text)
+  )
 }
 
 const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
@@ -226,9 +351,13 @@ const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
     case 'response.output_text.delta':
     case 'response.refusal.delta':
       return { text: asString(payload.delta) }
+    // 思考增量：OpenAI 标准事件，以及部分网关把增量挂在 response.delta /
+    // response.reasoning.delta 上的变体。
     case 'response.reasoning_text.delta':
     case 'response.reasoning_summary_text.delta':
-      return { thinking: asString(payload.delta) }
+    case 'response.reasoning.delta':
+    case 'response.reasoning_summary.delta':
+      return { thinking: reasoningText(payload.delta) ?? reasoningText(payload.text) }
     case 'response.completed': {
       const output = Array.isArray(response.output) ? response.output : []
       const toolCalls = output.flatMap((value): ResponsesToolCall[] => {
@@ -245,29 +374,58 @@ const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
           },
         ]
       })
+      // 部分网关把正文直接放在 response.output 的 message 项里，而不是走
+      // response.output_text.delta。done 帧到此才到，若不取这里就彻底丢了。
+      const fallbackText = output.flatMap((value) => {
+        const item = record(value)
+        if (item.type === 'function_call') {
+          return []
+        }
+        const text = outputItemText(item)
+        return typeof text === 'string' && text !== '' ? [text] : []
+      }).join('')
       return {
         done: true,
         stop: toolCalls.length > 0 ? 'tool_use' : 'end_turn',
         usage: openAIUsage(response.usage, 'responses'),
         title: asString(response.title),
+        ...(fallbackText !== '' ? { text: fallbackText } : {}),
         ...(toolCalls.length > 0 ? { toolCalls } : {}),
       }
     }
     case 'response.output_item.added':
     case 'response.output_item.done': {
       const item = record(payload.item)
-      if (item.type !== 'function_call') {
+      if (item.type === 'function_call') {
+        return {
+          tool: {
+            event: payload.type === 'response.output_item.added' ? 'start' : 'done',
+            itemId: asString(item.id) ?? '',
+            callId: asString(item.call_id) ?? '',
+            name: asString(item.name) ?? '',
+            arguments: asString(item.arguments) ?? '',
+          },
+        }
+      }
+      // 思考项：归到 thinking，绝不能当成正文（否则思考文字会出现在正文区）。
+      const itemType = asString(item.type)
+      if (itemType !== undefined && REASONING_PART_TYPES.has(itemType)) {
+        if (payload.type !== 'response.output_item.done') {
+          return {}
+        }
+        const thinking = reasoningItemText(item)
+        return thinking === undefined ? {} : { thinking }
+      }
+      // 部分第三方网关不流式下发 response.output_text.delta，而是在
+      // output_item.done 里一次性给出完整 message（content[].text）。
+      // 不取这里的话界面会「思考有、正文完全没有」。
+      const text = outputItemText(item)
+      if (text === undefined) {
         return {}
       }
-      return {
-        tool: {
-          event: payload.type === 'response.output_item.added' ? 'start' : 'done',
-          itemId: asString(item.id) ?? '',
-          callId: asString(item.call_id) ?? '',
-          name: asString(item.name) ?? '',
-          arguments: asString(item.arguments) ?? '',
-        },
-      }
+      return payload.type === 'response.output_item.done'
+        ? { text, stop: 'end_turn' }
+        : {}
     }
     case 'response.function_call_arguments.delta':
       return {

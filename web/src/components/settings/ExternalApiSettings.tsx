@@ -28,6 +28,7 @@ import {
 import { useApiKeyForm } from './useApiKeyForm.js'
 import { showToast } from '../base/toastState.js'
 import { streamChatMessage } from '../../services/api/client.js'
+import { useTranslate } from '../../i18n/index.js'
 import styles from './ExternalApiSettings.module.css'
 
 type TestEvent = {
@@ -187,6 +188,63 @@ const testNative = (url: string, apiKey: string): Promise<TestResult> =>
 
 const targetValue = (target: ChatTarget) => JSON.stringify(target)
 
+/** 各协议格式允许的联网搜索工具协议；保存时用于校验与降级。 */
+const TOOL_PROTOCOL_BY_FORMAT: Record<ChatApiFormat, readonly ExternalToolProtocol[]> = {
+  chat: ['none', 'openai-chat'],
+  responses: ['none', 'openai-responses'],
+  messages: ['none', 'anthropic-messages'],
+}
+
+const isToolProtocolAllowed = (
+  format: ChatApiFormat,
+  protocol: ExternalToolProtocol
+): boolean => TOOL_PROTOCOL_BY_FORMAT[format].includes(protocol)
+
+/** 地址结尾需要能对应到某个协议格式；不含路径时视为 base URL，交给推导逻辑兜底。 */
+const COMPLETE_ENDPOINT_SUFFIXES = ['/chat/completions', '/responses', '/messages'] as const
+
+/**
+ * 思考参数不被支持时的常见 400 文案关键词；命中则提示检查 thinking 开关。
+ * 刻意不含 invalid_request_error 这类通用错误码——那会把任何 400 都提示成
+ * 思考参数问题，反而误导用户。
+ */
+const THINKING_UNSUPPORTED_KEYWORDS = [
+  'thinking',
+  'reasoning',
+  'unsupported parameter',
+  'unknown parameter',
+  'unrecognized argument',
+  'unsupported field',
+  '不支持',
+  '无法识别',
+  '未知参数',
+  '参数错误',
+] as const
+
+const isThinkingRelatedMessage = (message: string): boolean => {
+  const lowered = message.toLowerCase()
+  return THINKING_UNSUPPORTED_KEYWORDS.some((keyword) => lowered.includes(keyword))
+}
+
+/** 地址结尾需要能对应到某个协议格式。 */
+const hasCompleteEndpointSuffix = (value: string): boolean =>
+  COMPLETE_ENDPOINT_SUFFIXES.some((suffix) => value.toLowerCase().endsWith(suffix))
+
+/** 地址含路径但结尾不对应任何协议格式时，提示可能不完整；纯 base URL 由推导逻辑兜底。 */
+const endpointMayBeIncomplete = (value: string): boolean => {
+  const trimmed = value.trim()
+  if (!trimmed || hasCompleteEndpointSuffix(trimmed)) {
+    return false
+  }
+  try {
+    const url = new URL(trimmed)
+    const path = url.pathname.replace(/\/+$/, '')
+    return path !== '' && path !== '/'
+  } catch {
+    return true
+  }
+}
+
 const parseTarget = (value: string): ChatTarget | null => {
   try {
     const parsed = JSON.parse(value) as Partial<ChatTarget>
@@ -200,6 +258,7 @@ const parseTarget = (value: string): ChatTarget | null => {
 
 export const ExternalApiSettings = () => {
   const locale = useSettings((state) => state.locale)
+  const t = useTranslate()
   const stored = useSettings((state) => state.chatCatalog)
   const defaultTargetMode = useSettings((state) => state.defaultTargetMode)
   const fixedTarget = useSettings((state) => state.fixedTarget)
@@ -350,6 +409,9 @@ export const ExternalApiSettings = () => {
         },
       }))
     } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error)
+      const thinkingHint = isThinkingRelatedMessage(raw) ? t('thinkingUnsupportedHint') : ''
+      const text = thinkingHint ? `${raw} ${thinkingHint}` : raw
       setTests((previous) => ({
         ...previous,
         [provider.key]: {
@@ -357,10 +419,7 @@ export const ExternalApiSettings = () => {
           candidates: [],
           status: {
             error: true,
-            text: tr(
-              `连接失败：${error instanceof Error ? error.message : String(error)}`,
-              `Connection failed: ${error instanceof Error ? error.message : String(error)}`
-            ),
+            text: tr(`连接失败：${text}`, `Connection failed: ${text}`),
           },
         },
       }))
@@ -370,9 +429,8 @@ export const ExternalApiSettings = () => {
   const testProviderTools = async (provider: EditableProvider) => {
     const model = provider.models.find((item) => item.enabled) ?? provider.models[0]
     const supported =
-      (provider.format === 'responses' && provider.toolProtocol === 'openai-responses') ||
-      (provider.format === 'chat' && provider.toolProtocol === 'openai-chat') ||
-      (provider.format === 'messages' && provider.toolProtocol === 'anthropic-messages')
+      isToolProtocolAllowed(provider.format, provider.toolProtocol) &&
+      provider.toolProtocol !== 'none'
     if (!supported || !model || !provider.apiKey.trim()) {
       setTests((previous) => ({
         ...previous,
@@ -517,15 +575,15 @@ export const ExternalApiSettings = () => {
         },
       })
     } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error)
+      const thinkingHint = isThinkingRelatedMessage(raw) ? t('thinkingUnsupportedHint') : ''
+      const text = thinkingHint ? `${raw} ${thinkingHint}` : raw
       setDeepseekTest({
         busy: false,
         candidates: [],
         status: {
           error: true,
-          text: tr(
-            `连接失败：${error instanceof Error ? error.message : String(error)}`,
-            `Connection failed: ${error instanceof Error ? error.message : String(error)}`
-          ),
+          text: tr(`连接失败：${text}`, `Connection failed: ${text}`),
         },
       })
     }
@@ -640,6 +698,7 @@ export const ExternalApiSettings = () => {
     const nextProviders: ChatProviderConfig[] = []
     const nextModels: ChatModelConfig[] = []
     const savedEditors: EditableProvider[] = []
+    const degradedProtocols: EditableProvider[] = []
 
     for (const [providerIndex, provider] of providers.entries()) {
       const name = provider.name.trim()
@@ -676,6 +735,16 @@ export const ExternalApiSettings = () => {
         })
         setSaving(false)
         return
+      }
+      // 协议格式 × 工具协议必须匹配；不匹配时自动降级为 none 并提示，避免搜索开关静默失效。
+      const toolProtocol: ExternalToolProtocol = isToolProtocolAllowed(
+        provider.format,
+        provider.toolProtocol
+      )
+        ? provider.toolProtocol
+        : 'none'
+      if (toolProtocol !== provider.toolProtocol) {
+        degradedProtocols.push({ ...provider, toolProtocol })
       }
       let providerId = provider.id
       if (!providerId || usedProviderIds.has(providerId)) {
@@ -741,10 +810,24 @@ export const ExternalApiSettings = () => {
         endpoint,
         format: provider.format,
         apiKey: provider.apiKey.trim(),
-        toolProtocol: provider.toolProtocol,
+        toolProtocol,
       })
-      savedEditors.push({ ...provider, id: providerId, name, endpoint, apiKey: provider.apiKey.trim(), models: savedProviderModels })
+      savedEditors.push({
+        ...provider,
+        id: providerId,
+        name,
+        endpoint,
+        apiKey: provider.apiKey.trim(),
+        toolProtocol,
+        models: savedProviderModels,
+      })
     }
+
+    // 配了工具协议但没有 DeepSeek Key 时，联网搜索由 App 调 DeepSeek Search API，会失败。
+    // 只提示仍保留工具协议的服务商；被降级的已关闭搜索开关。
+    const searchProviderWithoutDsKey = !useSettings.getState().apiKey
+      ? nextProviders.find((provider) => provider.toolProtocol !== 'none')
+      : undefined
 
     const catalog: ChatCatalog = {
       version: 2,
@@ -765,8 +848,26 @@ export const ExternalApiSettings = () => {
         setLastUsedTarget({ providerId: first.providerId, modelId: first.id })
       }
     }
-    setStatus({ error: false, text: tr('已保存全部服务商与模型。', 'All providers and models saved.') })
-    showToast(tr('服务商与模型已保存', 'Providers and models saved'))
+    const degradedNames = degradedProtocols
+      .map((provider) => provider.name.trim())
+      .filter(Boolean)
+    const savedText =
+      degradedNames.length > 0
+        ? tr(
+            `已保存全部服务商与模型；${degradedNames.join('、')} 的联网搜索工具协议与接口格式不匹配，已自动切换为“不支持联网搜索”。`,
+            `All providers and models saved. The web search tool protocol of ${degradedNames.join(', ')} does not match its API format, so it was reset to "Web search not supported".`
+          )
+        : tr('已保存全部服务商与模型。', 'All providers and models saved.')
+    setStatus({ error: false, text: savedText })
+    const searchProviderName = searchProviderWithoutDsKey?.name.trim() ?? ''
+    showToast(
+      searchProviderName
+        ? tr(
+            `${searchProviderName} 已配置联网搜索，但没有 DeepSeek API Key，搜索会失败，请先在账户页配置。`,
+            `${searchProviderName} has web search enabled but no DeepSeek API key, so search will fail. Add a key on the account page first.`
+          )
+        : tr('服务商与模型已保存', 'Providers and models saved')
+    )
     setSaving(false)
   }
 
@@ -781,12 +882,18 @@ export const ExternalApiSettings = () => {
     showToast(tr('外部服务商已删除', 'External providers removed'))
   }
 
+  const deepseekKeyCause =
+    deepseekKeyForm.cause instanceof Error
+      ? deepseekKeyForm.cause.message
+      : deepseekKeyForm.cause === undefined
+        ? ''
+        : String(deepseekKeyForm.cause)
   const targets = availableChatTargets(stored)
   const fixedTargetAvailable = targets.some(
     (target) =>
       target.providerId === fixedTarget.providerId && target.modelId === fixedTarget.modelId
   )
-const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabled).length
+  const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabled).length
 
   return (
     <div className={styles.panel}>
@@ -871,6 +978,12 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
               {deepseekKeyForm.error ? (
                 <p className={styles.status} data-error="" role="alert">
                   {deepseekKeyForm.error}
+                </p>
+              ) : null}
+              {deepseekKeyForm.cause !== undefined &&
+              isThinkingRelatedMessage(deepseekKeyCause) ? (
+                <p className={styles.hint} data-warning="">
+                  {t('thinkingUnsupportedHint')}
                 </p>
               ) : null}
               <div className={styles.providerActions}>
@@ -1036,6 +1149,12 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                             />
                             <span>{tr('支持 thinking', 'Supports thinking')}</span>
                           </label>
+                          <p className={styles.hint}>
+                            {tr(
+                              '仅当服务商文档声明支持思考/推理参数时勾选；勾选后若请求报错请取消勾选。',
+                              'Only enable this if the provider docs declare thinking/reasoning support; if requests fail after enabling it, turn it off.'
+                            )}
+                          </p>
                           <label className={styles.checkbox}>
                             <input
                               type="checkbox"
@@ -1109,6 +1228,12 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                         />
                         <span>{tr('支持 thinking', 'Supports thinking')}</span>
                       </label>
+                      <p className={styles.hint}>
+                        {tr(
+                          '仅当服务商文档声明支持思考/推理参数时勾选；勾选后若请求报错请取消勾选。',
+                          'Only enable this if the provider docs declare thinking/reasoning support; if requests fail after enabling it, turn it off.'
+                        )}
+                      </p>
                       <label className={styles.checkbox}>
                         <input
                           type="checkbox"
@@ -1184,6 +1309,20 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                         updateProviderField(provider.key, { endpoint: event.target.value })
                       }
                     />
+                    <span className={styles.hint}>
+                      {tr(
+                        '请填写完整接口地址，例如 Chat：https://xxx/v1/chat/completions，Responses：https://xxx/v1/responses，Messages：https://xxx/v1/messages。',
+                        'Enter the full endpoint URL, e.g. Chat: https://xxx/v1/chat/completions, Responses: https://xxx/v1/responses, Messages: https://xxx/v1/messages.'
+                      )}
+                    </span>
+                    {endpointMayBeIncomplete(provider.endpoint) ? (
+                      <span className={styles.hint} data-warning="">
+                        {tr(
+                          '地址可能不完整，测试连接可验证。',
+                          'This address may be incomplete; use Test connection to verify.'
+                        )}
+                      </span>
+                    ) : null}
                   </label>
                   <label className={styles.field}>
                     <span>{tr('协议格式（服务商级）', 'Protocol (provider-level)')}</span>
@@ -1192,6 +1331,7 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                       onChange={(event) =>
                         updateProviderField(provider.key, {
                           format: event.target.value as ChatApiFormat,
+                          // 切换格式时重置工具协议，避免留下不匹配组合。
                           toolProtocol: 'none',
                         })
                       }
@@ -1211,17 +1351,30 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                         })
                       }
                     >
-                      <option value="none">{tr('不支持联网搜索', 'Web search not supported')}</option>
-                      {provider.format === 'responses' ? (
-                        <option value="openai-responses">OpenAI Responses</option>
-                      ) : null}
-                      {provider.format === 'chat' ? (
-                        <option value="openai-chat">OpenAI Chat Completions</option>
-                      ) : null}
-                      {provider.format === 'messages' ? (
-                        <option value="anthropic-messages">Anthropic Messages</option>
-                      ) : null}
+                      {TOOL_PROTOCOL_BY_FORMAT[provider.format].map((option) => (
+                        <option key={option} value={option}>
+                          {option === 'none'
+                            ? tr('不支持联网搜索', 'Web search not supported')
+                            : option === 'openai-responses'
+                              ? 'OpenAI Responses'
+                              : option === 'openai-chat'
+                                ? 'OpenAI Chat Completions'
+                                : 'Anthropic Messages'}
+                        </option>
+                      ))}
                     </select>
+                    <span className={styles.hint}>
+                      {tr(
+                        '联网搜索由 App 调用 DeepSeek Search API；未配置 DeepSeek API Key 时搜索会失败。',
+                        'Web search is executed by the app through the DeepSeek Search API; it fails without a DeepSeek API key.'
+                      )}
+                    </span>
+                    <span className={styles.hint}>
+                      {tr(
+                        '协议格式与工具协议必须匹配；不匹配时保存会自动切换为“不支持联网搜索”。',
+                        'The tool protocol must match the API format; saving resets a mismatch to "Web search not supported".'
+                      )}
+                    </span>
                   </label>
                   <label className={styles.field}>
                     <span>{tr('API Key（服务商级，所有模型共用）', 'API key (provider-level, shared by all models)')}</span>
@@ -1332,6 +1485,12 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                                 />
                                 <span>{tr('该模型支持 thinking 参数', 'This model supports thinking')}</span>
                               </label>
+                              <p className={styles.hint}>
+                                {tr(
+                                  '仅当服务商文档声明支持思考/推理参数时勾选；勾选后若请求报错请取消勾选。',
+                                  'Only enable this if the provider docs declare thinking/reasoning support; if requests fail after enabling it, turn it off.'
+                                )}
+                              </p>
                               <label className={styles.checkbox}>
                                 <input
                                   type="checkbox"
@@ -1399,7 +1558,13 @@ const enabledDeepSeekCount = stored.deepseekModels.filter((model) => model.enabl
                     <button
                       type="button"
                       className={styles.smallButton}
-                      disabled={test.toolBusy || test.busy || saving || provider.toolProtocol === 'none'}
+                      disabled={
+                        test.toolBusy ||
+                        test.busy ||
+                        saving ||
+                        provider.toolProtocol === 'none' ||
+                        !isToolProtocolAllowed(provider.format, provider.toolProtocol)
+                      }
                       onClick={() => void testProviderTools(provider)}
                     >
                       {test.toolBusy

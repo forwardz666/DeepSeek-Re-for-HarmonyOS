@@ -5,11 +5,13 @@ import { setApiKey } from '../../services/settings.js'
 import { useTranslate } from '../../i18n/index.js'
 
 /** 输入 API Key 后先用 GET /models 校验，通过才保存 */
+export type ApiKeyFormFailure = { cause: unknown }
+
 export const useApiKeyForm = (onSaved?: () => void) => {
   const t = useTranslate()
   const [value, setValue] = useState('')
   const [verifying, setVerifying] = useState(false)
-  const [failure, setFailure] = useState<{ cause: unknown } | null>(null)
+  const [failure, setFailure] = useState<ApiKeyFormFailure | null>(null)
   const cause = failure?.cause
   const error =
     failure === null
@@ -48,5 +50,5 @@ export const useApiKeyForm = (onSaved?: () => void) => {
     }
   }
 
-  return { value, setValue, verifying, error, submit }
+  return { value, setValue, verifying, error, cause, submit }
 }

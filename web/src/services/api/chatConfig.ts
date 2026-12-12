@@ -222,19 +222,30 @@ export const isExternalApiConfigured = (config: ChatConfig): boolean =>
 export const isExternalApiReady = (config: ChatConfig): boolean =>
   isExternalApiConfigured(config) && config.apiKey.trim() !== ''
 
-/** 从 Chat Completions / Responses / Messages 地址推导 GET /models 地址。 */
+/** 推导 GET /models 时剥离的接口路径后缀，大小写不敏感。 */
+const CHAT_ENDPOINT_SUFFIX = /\/(?:chat\/completions|responses|messages)$/i
+
+/** 去掉末尾斜杠；根路径返回空串，便于拼接时不产生双斜杠。 */
+const trimTrailingSlash = (path: string): string => path.replace(/\/+$/, '')
+
+/**
+ * 从 Chat Completions / Responses / Messages 地址推导 GET /models 地址。
+ *
+ * - 接口地址（…/chat/completions、…/responses、…/messages）→ 换成 …/models
+ * - base URL（如 https://openrouter.ai/api/v1、https://api.xxx.com/v1）→ 追加 /models
+ * - 已以 /models 结尾 → 原样返回
+ * - query 参数保留：部分网关把鉴权或租户信息放在 query 上，清空会导致连接测试 401
+ */
 export const externalModelsEndpoint = (endpoint: string): string | null => {
   const normalized = parseChatEndpoint(endpoint)
   if (!normalized) {
     return null
   }
   const url = new URL(normalized)
-  const path = url.pathname.replace(/\/+$/, '')
-  if (!path.endsWith('/models')) {
-    const base = path.replace(/\/(?:chat\/completions|responses|messages)$/i, '')
-    url.pathname = `${base}/models`
+  const path = trimTrailingSlash(url.pathname)
+  if (!`${path}/`.toLowerCase().endsWith('/models/')) {
+    url.pathname = `${path.replace(CHAT_ENDPOINT_SUFFIX, '')}/models`
   }
-  url.search = ''
   return url.href
 }
 

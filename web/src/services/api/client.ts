@@ -1,5 +1,6 @@
 import { android } from '../../app/android.js'
 import { translate, type TranslationMessage } from '../../i18n/index.js'
+import { diagBegin, type DiagFrame, type DiagHandle } from '../diagStore.js'
 import { CHAT_API_PATHS, type ChatConfig } from './chatConfig.js'
 import {
   openAIRequest,
@@ -206,9 +207,51 @@ async function* streamMessage(apiKey: string, body: CreateMessageRequest, signal
   yield* readAnthropicStream(response, signal)
 }
 
-async function* readStreamPayloads(response: Response, signal: AbortSignal) {
+/**
+ * 诊断采样：把每轮的首/末帧原文与字段命中情况同时打进日志和诊断面板。
+ *
+ * 目的：第三方服务商返回的 SSE 形态差异很大，只靠读代码无法确定正文藏在
+ * 哪个字段。有了这几行，一次复现就能定位，不必反复猜测性改动。
+ */
+const logStreamSample = (
+  tag: string,
+  round: number,
+  first: string,
+  last: string,
+  stats: string,
+  diag?: DiagHandle
+): void => {
+  console.info(
+    `[ChatStream]${tag} 轮${round} 统计 ${stats}\n` +
+      `[ChatStream]${tag} 轮${round} 首帧 ${first}\n` +
+      `[ChatStream]${tag} 轮${round} 末帧 ${last}`
+  )
+  diag?.push({ round, kind: tag.trim(), first, last, ...parseStats(stats) })
+}
+
+/** 把统计串解析回结构化字段，避免调用点重复传参 */
+const parseStats = (stats: string): Omit<DiagFrame, 'round' | 'kind' | 'first' | 'last'> => {
+  const num = (key: string): number => {
+    const match = new RegExp(`${key}=(\\d+)`).exec(stats)
+    return match && match.length > 1 ? Number(match[1]) : 0
+  }
+  return {
+    frames: num('帧'),
+    tools: num('工具'),
+    textChars: num('解析正文'),
+    thinkingChars: num('解析思考'),
+    complete: stats.includes('complete=true'),
+    nonSse: '',
+  }
+}
+
+async function* readStreamPayloads(response: Response, signal: AbortSignal, tag = '') {
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!response.body || !contentType.toLowerCase().includes('text/event-stream')) {
+    // 第三方服务商没返回 SSE（stream:true 被忽略）时，这里是最关键的判据点。
+    console.info(
+      `[ChatStream]${tag} 非 SSE 响应 contentType=${contentType || '(空)'} status=${response.status}`
+    )
     throw await readErrorResponse(response, 'protocol', '')
   }
   for await (const { event: eventName, data } of readServerSentEvents(response.body, signal)) {
@@ -286,7 +329,7 @@ const customMessagesRequest = ({ model, system, messages, max_tokens }: CreateMe
 type NativeChatEvent = { id: string } & (
   | { type: 'headers'; status: number; mime: string }
   | { type: 'data'; bytes: string }
-  | { type: 'error'; message?: string }
+  | { type: 'error'; message?: string; code?: number }
   | { type: 'end' }
 )
 
@@ -294,8 +337,13 @@ const openAndroidChat = (
   device: NonNullable<typeof android>,
   config: ChatConfig,
   body: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  diag?: DiagHandle
 ) => {
+  /** 记录原生桥投递节奏，判断「一口气输出」出在桥还是渲染 */
+  const diagDataPace = (bytes: number): void => {
+    diag?.dataChunk(bytes)
+  }
   let id: string | null = null
   let headersReceived = false
   let receiver: ReadableStreamDefaultController<Uint8Array>
@@ -347,14 +395,26 @@ const openAndroidChat = (
       }
       case 'data':
         receiver.enqueue(Uint8Array.from(atob(chunk.bytes), (char) => char.charCodeAt(0)))
+        diagDataPace(chunk.bytes.length)
         break
       case 'end':
         close()
         receiver.close()
         break
-      case 'error':
-        fail(new ApiError('network', chunk.message ?? ''))
+      case 'error': {
+        // 原生在服务端已应答但状态码非 2xx 时会先补发 headers 并带上真实
+        // 状态码。用它构造错误，避免把鉴权/限流/参数错误误报成「网络异常」。
+        const status = typeof chunk.code === 'number' ? chunk.code : undefined
+        fail(
+          new ApiError(
+            'http',
+            chunk.message ?? '',
+            status,
+            status !== undefined ? `http_${status}` : undefined
+          )
+        )
         break
+      }
     }
   }
   window.addEventListener('android-custom-chat', onChunk)
@@ -380,14 +440,30 @@ export const streamChatMessage = (
 ) => {
   if (config.endpoint) {
     if (toolExecutor && body.search) {
+      // 工具循环是第三方 API 最易出问题的路径（正文形态多变 + 多轮往返），
+      // 统一记录一次请求的关键现场，供设置页「开发者诊断」查看。
+      const diag = diagBegin({
+        endpoint: config.endpoint,
+        format: config.format,
+        toolProtocol: config.toolProtocol ?? 'none',
+        model: body.model,
+        stream: true,
+        hasTools: true,
+      })
       if (config.format === 'responses' && config.toolProtocol === 'openai-responses') {
-        return streamResponsesWithTools(config, body, signal, toolExecutor)
+        return withDiagFinish(
+          streamResponsesWithTools(config, body, signal, toolExecutor, diag),
+          diag
+        )
       }
       if (config.format === 'chat' && config.toolProtocol === 'openai-chat') {
-        return streamChatWithTools(config, body, signal, toolExecutor)
+        return withDiagFinish(streamChatWithTools(config, body, signal, toolExecutor, diag), diag)
       }
       if (config.format === 'messages' && config.toolProtocol === 'anthropic-messages') {
-        return streamAnthropicWithTools(config, body, signal, toolExecutor)
+        return withDiagFinish(
+          streamAnthropicWithTools(config, body, signal, toolExecutor, diag),
+          diag
+        )
       }
     }
     return streamCompatibleMessage(config, body, signal, false)
@@ -440,27 +516,123 @@ const MAX_TOOL_CALLS_PER_ROUND = 10
 
 type TextPart = { type: 'text' | 'thinking'; text: string }
 
-function* partsToEvents(parts: TextPart[], startIndex = 0): Generator<MessageStreamEvent> {
-  let index = startIndex
-  for (const part of parts) {
-    yield {
-      type: 'content_block_start',
-      index,
-      content_block:
-        part.type === 'text'
-          ? { type: 'text', text: '' }
-          : { type: 'thinking', thinking: '', signature: '' },
+/**
+ * 工具循环专用的流式正文/思考块状态。
+ *
+ * 为什么需要它：三个工具循环原先把整轮 SSE 读完后一次性整段吐出，
+ * 原生明明是逐块流式的，界面却要等整轮结束才整段刷出。这里改为「边收边发」：
+ * 同一个块内把增量合并成一次 delta（每轮最多一次状态更新），块切换时才换 index。
+ * 工具块本身要等参数聚合完整，仍然整轮结束后一次性下发。
+ */
+class StreamingTextBlocks {
+  /** 待产出的事件队列：push 时入队，循环内 pull 时逐个 yield */
+  private readonly queue: MessageStreamEvent[] = []
+  private index: number
+  private type: TextPart['type'] | undefined
+  private buffer = ''
+  /** 已产出字数统计，供诊断使用 */
+  private textTotal = 0
+  private thinkingTotal = 0
+
+  /**
+   * @param baseIndex 本轮的事件索引基址。
+   *
+   * 工具循环有多轮，若每轮都从 0 开始，下一轮的 index 会与上一轮重复，
+   * applyEvent 的 blockIndexes 映射会把新块写进旧块的位置——表现为
+   * 「思考和正文混在一起」「正文被覆盖重发」。基址按轮次错开即可避免。
+   */
+  constructor(baseIndex = 0) {
+    this.index = baseIndex - 1
+  }
+
+  /**
+   * 收到一段正文/思考增量：立即生成事件入队。
+   *
+   * 同一段内的多次增量会合并成一次 delta（避免每个 token 一次 React 更新），
+   * 但不再等到整轮结束——调用方在每个 SSE 帧后 pull，界面因此能逐段刷新。
+   */
+  push(type: TextPart['type'], text: string): void {
+    if (text === '') {
+      return
     }
-    yield {
+    if (type !== this.type) {
+      // 切换块类型时先闭合前一块：否则前一个思考块拿不到 content_block_stop，
+      // 界面会一直显示「思考中」。
+      this.finishBlock()
+      this.type = type
+      this.index += 1
+      this.queue.push({
+        type: 'content_block_start',
+        index: this.index,
+        content_block:
+          type === 'text'
+            ? { type: 'text', text: '' }
+            : { type: 'thinking', thinking: '', signature: '' },
+      })
+    }
+    this.buffer += text
+  }
+
+  /** 把缓冲的增量作为一次 delta 入队（不闭合块） */
+  flushBuffer(): void {
+    if (this.type === undefined || this.buffer === '') {
+      this.buffer = ''
+      return
+    }
+    const type = this.type
+    const text = this.buffer
+    this.queue.push({
       type: 'content_block_delta',
-      index,
+      index: this.index,
       delta:
-        part.type === 'text'
-          ? { type: 'text_delta', text: part.text }
-          : { type: 'thinking_delta', thinking: part.text },
+        type === 'text'
+          ? { type: 'text_delta', text }
+          : { type: 'thinking_delta', thinking: text },
+    })
+    if (type === 'text') {
+      this.textTotal += text.length
+    } else {
+      this.thinkingTotal += text.length
     }
-    yield { type: 'content_block_stop', index }
-    index += 1
+    this.buffer = ''
+  }
+
+  /** 结束当前块（块切换或本轮收尾时调用） */
+  finishBlock(): void {
+    if (this.type === undefined) {
+      return
+    }
+    this.flushBuffer()
+    this.queue.push({ type: 'content_block_stop', index: this.index })
+    this.type = undefined
+  }
+
+  /**
+   * 取出所有待产出事件（每收到一帧 SSE 后调用）。
+   * 先把缓冲的增量入队，保证本帧的内容立刻可见。
+   */
+  drain(): MessageStreamEvent[] {
+    this.flushBuffer()
+    if (this.queue.length === 0) {
+      return []
+    }
+    return this.queue.splice(0, this.queue.length)
+  }
+
+  /** 本轮收尾：闭合当前块并返回剩余事件 */
+  finish(): MessageStreamEvent[] {
+    this.finishBlock()
+    return this.drain()
+  }
+
+  /** 诊断用：已产出的正文总字数 */
+  textLength(): number {
+    return this.textTotal
+  }
+
+  /** 诊断用：已产出的思考总字数 */
+  thinkingLength(): number {
+    return this.thinkingTotal
   }
 }
 
@@ -595,11 +767,44 @@ const toToolUseBlock = (execution: ClientToolExecution, id: string): ServerToolU
   }
 }
 
+/**
+ * 给工具循环套一层收尾：无论正常结束还是抛错，都把最终解析结果写进诊断面板，
+ * 这样「正文 0 字」还是「抛了异常」一眼可辨。
+ */
+async function* withDiagFinish(
+  source: AsyncGenerator<MessageStreamEvent>,
+  diag?: DiagHandle
+): AsyncGenerator<MessageStreamEvent> {
+  let text = 0
+  let thinking = 0
+  try {
+    for await (const event of source) {
+      if (event.type === 'content_block_delta') {
+        if (event.delta.type === 'text_delta') {
+          text += event.delta.text.length
+        } else if (event.delta.type === 'thinking_delta') {
+          thinking += event.delta.thinking.length
+        }
+      }
+      yield event
+    }
+    diag?.finish({ text, thinking })
+  } catch (error) {
+    diag?.finish({
+      text,
+      thinking,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    throw error
+  }
+}
+
 async function* streamResponsesWithTools(
   config: ChatConfig,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  executeTools: ClientToolExecutor
+  executeTools: ClientToolExecutor,
+  diag?: DiagHandle
 ): AsyncGenerator<MessageStreamEvent> {
   const endpoint = config.endpoint
   const initial = openAIRequest('responses', body, false, config.supportsThinking) as Record<
@@ -612,7 +817,7 @@ async function* streamResponsesWithTools(
   const send = async (payload: Record<string, unknown>) => {
     const serialized = JSON.stringify(payload)
     if (android) {
-      const native = openAndroidChat(android, config, serialized, signal)
+      const native = openAndroidChat(android, config, serialized, signal, diag)
       return { response: await native.response, close: native.close }
     }
     const response = await request(endpoint, {
@@ -630,6 +835,10 @@ async function* streamResponsesWithTools(
     return { response, close: () => {} }
   }
 
+  // 全程共享一个块序列：思考/正文跨轮连续，index 单调递增，
+  // 避免每轮重建导致块断裂、覆盖（表现为「思考和正文混在一起」）。
+  const blocks = new StreamingTextBlocks()
+
   while (round <= MAX_TOOL_ROUNDS + 1) {
     const payload: Record<string, unknown> = {
       ...initial,
@@ -639,17 +848,27 @@ async function* streamResponsesWithTools(
       parallel_tool_calls: true,
     }
     const { response, close } = await send(payload)
-    const parts: TextPart[] = []
     const calls = new Map<string, ResponsesToolCall>()
     let complete = false
+    let frameCount = 0
     try {
       if (!response.ok) {
         throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
       }
-      for await (const packet of readStreamPayloads(response, signal)) {
+      let firstFrame = ''
+      let lastFrame = ''
+      let textChars = 0
+      let thinkingChars = 0
+      /** 流是否自然读到末尾（[DONE] 或 for-await 正常结束），与「服务端提前断流」区分 */
+      let reachedEnd = false
+      for await (const packet of readStreamPayloads(response, signal, ' responses')) {
         if (packet.done) {
+          reachedEnd = true
           break
         }
+        frameCount += 1
+        if (firstFrame === '') firstFrame = String(packet.data).slice(0, 400)
+        lastFrame = String(packet.data).slice(0, 400)
         const frame = readOpenAIFrame('responses', packet.payload)
         if (frame.error) {
           throw new ApiError('stream', frame.error.message, undefined, frame.error.code)
@@ -664,36 +883,48 @@ async function* streamResponsesWithTools(
           mergeToolCall(calls, call)
         }
         if (frame.thinking) {
-          const last = parts.at(-1)
-          if (last?.type === 'thinking') {
-            last.text += frame.thinking
-          } else {
-            parts.push({ type: 'thinking', text: frame.thinking })
-          }
+          thinkingChars += frame.thinking.length
+          blocks.push('thinking', frame.thinking)
         }
         if (frame.text) {
-          const last = parts.at(-1)
-          if (last?.type === 'text') {
-            last.text += frame.text
-          } else {
-            parts.push({ type: 'text', text: frame.text })
-          }
+          textChars += frame.text.length
+          blocks.push('text', frame.text)
         }
+        // 关键：每个 SSE 帧后立即把新增量交给界面，不再等整轮结束。
+        // 同一段内的多次增量已在 StreamingTextBlocks 内合并成一次 delta，
+        // 因此既能逐段刷新，又不会每个 token 触发一次 React 更新。
+        yield* blocks.drain()
         if (frame.done) {
           complete = true
           break
         }
       }
+      // 部分网关（如 LongCat 的 Responses 接口）既不发 response.completed，
+      // 也不发 [DONE]，发完最后一个 delta 就关闭连接。此前只认 complete，
+      // 于是把已经解析好的正文/思考整轮丢弃，界面表现为「思考有、正文没有」
+      // 甚至什么都没有。这里把「读到流末尾」也视为正常结束。
+      if (!complete && reachedEnd) {
+        complete = true
+      }
+      logStreamSample(
+        ' responses', round, firstFrame, lastFrame,
+        `帧=${frameCount} 工具=${calls.size} 解析正文=${textChars}字 解析思考=${thinkingChars}字 ` +
+        `累积正文=${blocks.textLength()}字 累积思考=${blocks.thinkingLength()}字 ` +
+        `complete=${complete} 读到末尾=${reachedEnd}`,
+        diag
+      )
     } finally {
       close()
     }
-    if (!complete) {
+    // 只在「一帧都没收到」时才判定为中断；收到过内容就交给 UI，不丢弃。
+    if (!complete && frameCount === 0) {
       throw new ApiError('interrupted', '')
     }
 
     const toolCalls = [...calls.values()]
     if (toolCalls.length === 0) {
-      yield* partsToEvents(parts)
+      // 最后一轮：闭合当前块并把缓冲的正文/思考交给界面。
+      yield* blocks.finish()
       yield {
         type: 'message_delta',
         delta: { stop_reason: 'end_turn', stop_sequence: null },
@@ -702,8 +933,7 @@ async function* streamResponsesWithTools(
       return
     }
 
-    // 工具轮中只保留模型的思考过程，不把可能包含工具意图的正文展示出来。
-    yield* partsToEvents(parts.filter((part) => part.type === 'thinking'))
+    // 工具轮：本轮内容已在循环内逐帧下发，这里只需收尾。
 
     if (round > MAX_TOOL_ROUNDS) {
       throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
@@ -796,7 +1026,8 @@ async function* streamChatWithTools(
   config: ChatConfig,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  executeTools: ClientToolExecutor
+  executeTools: ClientToolExecutor,
+  diag?: DiagHandle
 ): AsyncGenerator<MessageStreamEvent> {
   const endpoint = config.endpoint
   const initial = openAIRequest('chat', body, false, config.supportsThinking) as Record<string, unknown>
@@ -831,7 +1062,7 @@ async function* streamChatWithTools(
   const send = async (payload: Record<string, unknown>) => {
     const serialized = JSON.stringify(payload)
     if (android) {
-      const native = openAndroidChat(android, config, serialized, signal)
+      const native = openAndroidChat(android, config, serialized, signal, diag)
       return { response: await native.response, close: native.close }
     }
     const response = await request(endpoint, {
@@ -848,17 +1079,28 @@ async function* streamChatWithTools(
     })
     return { response, close: () => {} }
   }
+  // 全程共享一个块序列（同 responses 分支）
+  const blocks = new StreamingTextBlocks()
   while (round <= MAX_TOOL_ROUNDS + 1) {
     const payload = { ...initial, messages, tools: [searchTool, readUrlTool], tool_choice: 'auto', parallel_tool_calls: true }
     const { response, close } = await send(payload)
-    const parts: TextPart[] = []
     const calls = new Map<number, ResponsesToolCall>()
     let stop: StopReason | undefined
     let complete = false
+    let frameCount = 0
     try {
       if (!response.ok) throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
-      for await (const packet of readStreamPayloads(response, signal)) {
-        if (packet.done) { complete = true; break }
+      let firstFrame = ''
+      let lastFrame = ''
+      let textChars = 0
+      let thinkingChars = 0
+      /** 流是否自然读到末尾，与「服务端发完就断连」区分 */
+      let reachedEnd = false
+      for await (const packet of readStreamPayloads(response, signal, ' chat')) {
+        if (packet.done) { reachedEnd = true; complete = true; break }
+        frameCount += 1
+        if (firstFrame === '') firstFrame = String(packet.data).slice(0, 400)
+        lastFrame = String(packet.data).slice(0, 400)
         const frame = readOpenAIFrame('chat', packet.payload)
         if (frame.error) throw new ApiError('stream', frame.error.message, undefined, frame.error.code)
         if (packet.eventName === 'error') throw new ApiError('stream', packet.data)
@@ -870,27 +1112,38 @@ async function* streamChatWithTools(
           calls.set(delta.index, call)
         }
         if (frame.thinking) {
-          const last = parts.at(-1)
-          if (last?.type === 'thinking') last.text += frame.thinking
-          else parts.push({ type: 'thinking', text: frame.thinking })
+          thinkingChars += frame.thinking.length
+          blocks.push('thinking', frame.thinking)
         }
         if (frame.text) {
-          const last = parts.at(-1)
-          if (last?.type === 'text') last.text += frame.text
-          else parts.push({ type: 'text', text: frame.text })
+          textChars += frame.text.length
+          blocks.push('text', frame.text)
         }
+        // 每帧立即下发（同 responses 分支）
+        yield* blocks.drain()
         stop = frame.stop ?? stop
       }
+      // 同 responses 分支：网关发完就断连时不发 [DONE]，读到末尾也算正常结束，
+      // 否则已解析的正文/思考会被整轮丢弃。
+      if (!complete && reachedEnd) { complete = true }
+      logStreamSample(
+        ' chat', round, firstFrame, lastFrame,
+        `帧=${frameCount} 工具=${calls.size} 解析正文=${textChars}字 解析思考=${thinkingChars}字 ` +
+        `累积正文=${blocks.textLength()}字 累积思考=${blocks.thinkingLength()}字 ` +
+        `complete=${complete} 读到末尾=${reachedEnd}`,
+        diag
+      )
     } finally { close() }
-    if (!complete) throw new ApiError('interrupted', '')
+    // 只在「一帧都没收到」时才判定为中断。
+    if (!complete && frameCount === 0) throw new ApiError('interrupted', '')
 const toolCalls = [...calls.values()]
     if (toolCalls.length === 0) {
-      yield* partsToEvents(parts)
+      yield* blocks.finish()
       yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null } }
       yield { type: 'message_stop' }
       return
     }
-    yield* partsToEvents(parts.filter((part) => part.type === 'thinking'))
+    // 工具轮：本轮内容已在循环内逐帧下发，这里只需收尾。
     if (round > MAX_TOOL_ROUNDS) throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
     const executable = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND)
     const skipped = toolCalls.slice(MAX_TOOL_CALLS_PER_ROUND)
@@ -936,7 +1189,8 @@ async function* streamAnthropicWithTools(
   config: ChatConfig,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  executeTools: ClientToolExecutor
+  executeTools: ClientToolExecutor,
+  diag?: DiagHandle
 ): AsyncGenerator<MessageStreamEvent> {
   const ANTHROPIC_SEARCH_TOOL = {
     name: 'web_search',
@@ -971,7 +1225,7 @@ async function* streamAnthropicWithTools(
   const send = async (payload: Record<string, unknown>) => {
     const serialized = JSON.stringify(payload)
     if (android) {
-      const native = openAndroidChat(android, config, serialized, signal)
+      const native = openAndroidChat(android, config, serialized, signal, diag)
       return { response: await native.response, close: native.close }
     }
     const response = await request(endpoint, {
@@ -992,6 +1246,8 @@ async function* streamAnthropicWithTools(
     })
     return { response, close: () => {} }
   }
+  // 全程共享一个块序列（同 responses / chat 分支）
+  const blocks = new StreamingTextBlocks()
   while (round <= MAX_TOOL_ROUNDS + 1) {
     const payload = {
       model: body.model,
@@ -1003,14 +1259,23 @@ async function* streamAnthropicWithTools(
       stream: true,
     }
     const { response, close } = await send(payload)
-    const parts: TextPart[] = []
     const calls = new Map<number, ResponsesToolCall>()
     let stop: StopReason | undefined
     let complete = false
+    let frameCount = 0
     try {
       if (!response.ok) throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
-      for await (const packet of readStreamPayloads(response, signal)) {
-        if (packet.done) break
+      let firstFrame = ''
+      let lastFrame = ''
+      let textChars = 0
+      let thinkingChars = 0
+      /** 流是否自然读到末尾，与「服务端发完就断连」区分 */
+      let reachedEnd = false
+      for await (const packet of readStreamPayloads(response, signal, ' messages')) {
+        if (packet.done) { reachedEnd = true; break }
+        frameCount += 1
+        if (firstFrame === '') firstFrame = String(packet.data).slice(0, 400)
+        lastFrame = String(packet.data).slice(0, 400)
         const event = record(packet.payload)
         if (event.type === 'error') {
           const detail = record(event.error)
@@ -1031,13 +1296,11 @@ async function* streamAnthropicWithTools(
           const delta = record(event.delta)
           const index = typeof event.index === 'number' ? event.index : 0
           if (delta.type === 'text_delta' && isString(delta.text)) {
-            const last = parts.at(-1)
-            if (last?.type === 'text') last.text += delta.text
-            else parts.push({ type: 'text', text: delta.text })
+            textChars += delta.text.length
+            blocks.push('text', delta.text)
           } else if (delta.type === 'thinking_delta' && isString(delta.thinking)) {
-            const last = parts.at(-1)
-            if (last?.type === 'thinking') last.text += delta.thinking
-            else parts.push({ type: 'thinking', text: delta.thinking })
+            thinkingChars += delta.thinking.length
+            blocks.push('thinking', delta.thinking)
           } else if (delta.type === 'input_json_delta' && isString(delta.partial_json)) {
             const call = calls.get(index)
             if (call) call.arguments += delta.partial_json
@@ -1050,17 +1313,31 @@ async function* streamAnthropicWithTools(
           complete = true
           break
         }
+        // 每个事件后立即下发新增量（同 responses / chat 分支）
+        yield* blocks.drain()
       }
+      // 同 responses / chat 分支：读到流末尾即视为正常结束，不丢弃已解析内容。
+      if (!complete && reachedEnd) { complete = true }
+      logStreamSample(
+        ' messages', round, firstFrame, lastFrame,
+        `帧=${frameCount} 工具=${calls.size} 解析正文=${textChars}字 解析思考=${thinkingChars}字 ` +
+        `累积正文=${blocks.textLength()}字 累积思考=${blocks.thinkingLength()}字 ` +
+        `complete=${complete} 读到末尾=${reachedEnd}`,
+        diag
+      )
     } finally { close() }
-    if (!complete) throw new ApiError('interrupted', '')
-    const toolCalls = [...calls.values()].filter((call) => call.name === 'web_search')
+    // 只在「一帧都没收到」时才判定为中断。
+    if (!complete && frameCount === 0) throw new ApiError('interrupted', '')
+    const toolCalls = [...calls.values()].filter(
+      (call) => call.name === 'web_search' || call.name === 'read_url'
+    )
     if (toolCalls.length === 0) {
-      yield* partsToEvents(parts)
+      yield* blocks.finish()
       yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null } }
       yield { type: 'message_stop' }
       return
     }
-    yield* partsToEvents(parts.filter((part) => part.type === 'thinking'))
+    // 工具轮：本轮内容已在循环内逐帧下发，这里只需收尾。
     if (round > MAX_TOOL_ROUNDS) throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
     const executable = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND)
     const skipped = toolCalls.slice(MAX_TOOL_CALLS_PER_ROUND)

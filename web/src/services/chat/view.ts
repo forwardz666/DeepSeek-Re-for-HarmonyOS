@@ -356,6 +356,25 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
     }
   })
 
+  // 流式期间把尚未 flush 的正文作为「进行中的正文」暴露出来。
+  //
+  // 此前 pendingText 只在遇到思考块/工具块时才 flush，因此纯正文回复（没有
+  // 工具调用的第三方 API）会一直累积，直到回答结束才一次性出现——这就是
+  // 「正文一口气输出」的根因，与渲染层无关（实测渲染刷新 277 次/12.5s）。
+  // 这里在流式期间用累积内容即时生成正文，回答结束后仍走 flushPreamble
+  // 的老路径，保证既有排版与引用行为不变。
+  if (streaming && pendingText.length > 0) {
+    const { markdown, text } = joinTextBlocks(pendingText, registry)
+    if (markdown.trim()) {
+      return {
+        steps,
+        answer: { markdown, text },
+        sources: registry.list,
+        searchResults,
+      }
+    }
+  }
+
   const answer = pendingText.length > 0 ? joinTextBlocks(pendingText, registry) : null
   return {
     steps,

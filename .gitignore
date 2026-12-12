@@ -8,3 +8,6 @@ oh_modules/
 
 # IDE
 .idea/
+
+# 本机 SDK 路径，由 DevEco/hvigor 生成，不应入库
+local.properties

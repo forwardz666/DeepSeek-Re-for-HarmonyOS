@@ -1,0 +1,1 @@
+"use strict";(Array.isArray(self.webpackChunkdeepseek_app_replica)?self.webpackChunkdeepseek_app_replica:self.webpackChunkdeepseek_app_replica=[]).push([[5820],{5820(e,p,a){a.d(p,{createArchitectureServices:()=>r.S});var r=a(3738);a(976)}}]);

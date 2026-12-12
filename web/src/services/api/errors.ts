@@ -1,17 +1,31 @@
 import { ApiError } from './client.js'
 
+/**
+ * 上下文容量错误：官方与第三方网关文案差异很大，这里按「输入/上下文超长」
+ * 归为一类，互不重叠。只描述输入侧，输出达到 max_tokens 是正常结束，不在此列。
+ */
 const contextOverflow =
-  /\b(?:maximum context length|context (?:window|length)(?: (?:is|was))? exceeded|exceeds? (?:the |this model.s )?(?:maximum |max )?context (?:window|length)|input[-_ ]tokens? exceed(?:s|ed)? the limit|user input too long, \d+ tokens exceeds max \d+ tokens)\b/i
+  /\b(?:maximum context length|context (?:window|length)(?: (?:is|was))? exceeded|exceeds? (?:the |this model.s )?(?:maximum |max )?context (?:window|length)|context_length_exceeded|context_window_exceeded|input[-_ ]tokens? exceed(?:s|ed)? the limit|user input too long, \d+ tokens exceeds max \d+ tokens|too many tokens|input is too long|prompt is too long|reduce the length|reduce the length of|maximum (?:input|prompt) (?:length|tokens)|string too long|(?:input|prompt|context) (?:length )?exceeds? (?:the )?(?:maximum|limit))\b/i
+
+/**
+ * 中文语境的同类文案，只匹配「上下文/输入超长」这一类。
+ * 刻意不用「超出限制」「内容过多」这类宽泛词——那会把限流、鉴权、
+ * 参数校验等错误误判成上下文溢出，从而触发错误的历史裁剪。
+ */
+const contextOverflowZh =
+  /(上下文|对话历史|输入|提示词|prompt).{0,12}(超长|过长|超过最大|超出最大|超过长度|长度超限|太长了)|(超过|超出).{0,8}(最大|上限).{0,8}(上下文|输入|长度|token)/i
+
 const attachmentOverflow =
   /\b(?:too many|at most \d+) (?:documents|images)\b|\b(?:document|image) (?:count|tokens|text size|total size) (?:limit exceeded|exceeds?)\b/i
 
 /** 只匹配上下文容量错误，额度、普通 400 和生成达到 max_tokens 各自走原流程。 */
 export const isContextOverflow = (error: unknown): error is ApiError =>
   error instanceof ApiError &&
-  (error.status === 400 || error.kind === 'stream') &&
+  (error.status === 400 || error.status === 413 || error.kind === 'stream') &&
   (error.code === 'context_length_exceeded' ||
     error.code === 'context_window_exceeded' ||
     contextOverflow.test(error.message) ||
+    contextOverflowZh.test(error.message) ||
     attachmentOverflow.test(error.message))
 
 /**

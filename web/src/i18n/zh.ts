@@ -285,6 +285,7 @@ export const zh = {
   chatInputPlaceholderChat: '请输入消息',
   deactivatedThinkTooltip: '先思考后回答，解决推理问题',
   externalApiThinkingUnsupported: '当前外部接口未声明支持 thinking 参数',
+  thinkingUnsupportedHint: '若这是思考/推理参数导致的 400 错误，请取消勾选该模型的 thinking 开关。',
 
   visionUnsupported: '当前模型不支持图片输入，请先切换支持识图的模型',
   pdfValidating: '正在校验 PDF…',

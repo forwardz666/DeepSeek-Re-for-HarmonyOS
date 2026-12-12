@@ -115,7 +115,14 @@ const fetchNative = (url: string, signal: AbortSignal): Promise<ReadUrlPage> => 
   })
 }
 
-/** 读取公网网页并抽取正文；Harmony 走原生 HTTP，桌面浏览器走 fetch。 */
+/**
+ * 读取公网网页并抽取正文。
+ *
+ * 抓取降级顺序：原生桥（鸿蒙，更快且不消耗 DeepSeek 额度）→ DeepSeek Fetch
+ * → 浏览器 fetch。原设计是「有 DeepSeek Key 就优先用 DeepSeek Fetch」，这里
+ * 只在 android 桥可用时把它排在第二位；桌面浏览器与桥不可用时行为不变，
+ * DeepSeek 官方路径仍可用。原生失败时继续走原有降级链，不直接抛错。
+ */
 export const readUrlPage = async (
   value: string,
   apiKey: string,
@@ -124,6 +131,15 @@ export const readUrlPage = async (
   const url = normalizeReadableUrl(value)
   if (!url) throw new Error('Only public HTTP/HTTPS URLs can be read')
   signal.throwIfAborted()
+  let nativeError: unknown
+  if (android?.fetchWebPage) {
+    try {
+      return await fetchNative(url, signal)
+    } catch (error) {
+      if (signal.aborted) throw error
+      nativeError = error
+    }
+  }
   let deepSeekError: unknown
   if (apiKey.trim()) {
     try {
@@ -133,8 +149,10 @@ export const readUrlPage = async (
       deepSeekError = error
     }
   }
-  if (deepSeekError && !android?.fetchWebPage) throw deepSeekError
-  if (android?.fetchWebPage) return fetchNative(url, signal)
+  // 两条通道都失败时，优先报告 DeepSeek 的错误：它是多数用户配置的主路径，
+  // 报错文案更贴近实际原因（原生抓取失败多为 ArkWeb 侧限制）。
+  if (deepSeekError) throw deepSeekError
+  if (nativeError) throw nativeError
   const response = await fetch(url, {
     method: 'GET', credentials: 'omit', redirect: 'follow', signal,
     headers: { Accept: 'text/html,application/xhtml+xml,text/plain;q=0.8' },

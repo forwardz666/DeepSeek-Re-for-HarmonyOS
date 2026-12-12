@@ -1,44 +1,62 @@
 import { useEffect, useRef, useState } from 'react'
 
-/** 两次更新的最长间隔 */
-const MAX_WAIT = 2000
-/** 上次渲染耗时的倍数，过了这段时间才允许下次更新 */
-const TIME_CONSUMING_RATE = 2
+/**
+ * 两次更新的最短间隔：把过快到达的增量合并成一次渲染，避免每个 token 都
+ * 触发一次完整的 Markdown 解析。
+ *
+ * 只做「下限」节流，不按渲染耗时放大、也不设长上限——曾经的
+ * MAX_WAIT=2000ms + 耗时 ×2 会把流式回答压成「每 2 秒刷一大段」。
+ */
+const MIN_INTERVAL = 50
 
 /**
- * 流式过程中按渲染耗时节流 Markdown 内容的更新：
- * 更新输出时记录开始时间，提交后按耗时 × TIME_CONSUMING_RATE（不超过 MAX_WAIT）
- * 算出下次允许更新的时间点，并遵守最短更新间隔；连续输入合并为最新内容。
+ * 流式过程中按最短间隔节流 Markdown 内容：
+ * - 距上次提交超过 MIN_INTERVAL 时立即提交（跟手、流畅）；
+ * - 未到时间则挂一个定时器，到点提交**最新**内容。
+ *
+ * 关键点：定时器回调里读 ref 而不是闭包，否则等待期间到达的新内容会被
+ * 旧闭包覆盖，造成丢字（实测「你好，世界！」被吞成「好界」）。
  * 关闭节流时直接返回最新内容。
  */
 export const useThrottleMarkdownRender = (content: string, enable: boolean, minInterval = 0) => {
-  // 首次渲染从挂载时开始计时
-  const startRef = useRef(performance.now())
-  const updatableAtRef = useRef(0)
+  const interval = Math.max(minInterval, enable ? MIN_INTERVAL : 0)
   const [output, setOutput] = useState(content)
+  const contentRef = useRef(content)
+  const outputRef = useRef(content)
+  const timerRef = useRef(0)
+  const lastAtRef = useRef(0)
+
+  // 始终让 ref 指向最新内容，供定时器回调读取
+  contentRef.current = content
 
   useEffect(() => {
-    const now = performance.now()
-    const renderCost = (now - startRef.current) * TIME_CONSUMING_RATE
-    updatableAtRef.current = now + Math.min(MAX_WAIT, Math.max(minInterval, renderCost))
-  }, [minInterval, output])
-
-  useEffect(() => {
-    if (!enable || content === output) {
+    if (!enable || content === outputRef.current) {
       return
     }
-    const update = () => {
-      startRef.current = performance.now()
+    const elapsed = performance.now() - lastAtRef.current
+    if (elapsed >= interval) {
+      lastAtRef.current = performance.now()
+      outputRef.current = content
       setOutput(content)
-    }
-    const delay = updatableAtRef.current - performance.now()
-    if (delay <= 0) {
-      update()
       return
     }
-    const timer = setTimeout(update, delay)
-    return () => clearTimeout(timer)
-  }, [content, enable, output])
+    if (timerRef.current !== 0) {
+      window.clearTimeout(timerRef.current)
+    }
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = 0
+      lastAtRef.current = performance.now()
+      const latest = contentRef.current
+      outputRef.current = latest
+      setOutput(latest)
+    }, interval - elapsed)
+    return () => {
+      if (timerRef.current !== 0) {
+        window.clearTimeout(timerRef.current)
+        timerRef.current = 0
+      }
+    }
+  }, [content, enable, interval])
 
   return enable ? output : content
 }
