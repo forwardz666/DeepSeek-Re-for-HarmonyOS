@@ -41,6 +41,8 @@ interface RequestHeaders {
   'anthropic-version'?: string
   'x-api-key'?: string
   'Authorization'?: string
+  'User-Agent'?: string
+  'x-opencode-session'?: string
 }
 
 interface TestEvent {
@@ -88,6 +90,9 @@ class PendingChat {
 export class ChatProxyService {
   /** 单次 fetchWebPage 交给 Web 的最大字符数：Web 侧正文上限 1.2 万字，留余量 */
   private static readonly MAX_PAGE_CHARS: number = 400 * 1024
+  /** OpenCode Go 要求客户端用自己的 User-Agent 标识（不能用通用 HTTP 库名） */
+  private static readonly USER_AGENT: string = 'DeepSeekRe-HarmonyOS/1.0.74'
+  private static readonly DEFAULT_OPENCODE_SESSION: string = 'dsr-harmony-default'
   private readonly host: BridgeHost
   private readonly storage: StorageService
   private readonly requests: Map<string, PendingChat> = new Map<string, PendingChat>()
@@ -200,6 +205,24 @@ export class ChatProxyService {
     return ''
   }
 
+  /** 判断地址是否属于 OpenCode Go（opencode.ai 及其子域） */
+  private static isOpenCodeEndpoint(endpoint: string): boolean {
+    const match = /^https?:\/\/([^/?#]+)/i.exec(endpoint)
+    if (match === null || match.length < 2) {
+      return false
+    }
+    let host = match[1].toLowerCase()
+    const at = host.lastIndexOf('@')
+    if (at >= 0) {
+      host = host.substring(at + 1)
+    }
+    const colon = host.indexOf(':')
+    if (colon >= 0) {
+      host = host.substring(0, colon)
+    }
+    return host === 'opencode.ai' || host.endsWith('.opencode.ai')
+  }
+
   private parseHeaders(headers: Object): HeaderInfo {
     let status = 0
     let mime = 'text/event-stream'
@@ -265,7 +288,13 @@ export class ChatProxyService {
     this.cleanup(entry)
   }
 
-  begin(endpoint: string, format: string, body: string, providerId?: string): string | null {
+  begin(
+    endpoint: string,
+    format: string,
+    body: string,
+    providerId?: string,
+    sessionId?: string
+  ): string | null {
     if (!/^https?:\/\//i.test(endpoint) || body.trim() === '') {
       return null
     }
@@ -275,18 +304,46 @@ export class ChatProxyService {
     const entry = new PendingChat(id, request)
     this.requests.set(id, entry)
 
-    const headers: RequestHeaders = format === 'messages'
-      ? {
+    const openCode = ChatProxyService.isOpenCodeEndpoint(endpoint)
+    const openCodeSession = sessionId !== undefined && sessionId !== ''
+      ? sessionId
+      : ChatProxyService.DEFAULT_OPENCODE_SESSION
+    let headers: RequestHeaders
+    if (format === 'messages') {
+      if (openCode) {
+        headers = {
           'Content-Type': 'application/json',
           'Accept': 'text/event-stream',
           'anthropic-version': '2023-06-01',
-          'x-api-key': apiKey
+          'x-api-key': apiKey,
+          'User-Agent': ChatProxyService.USER_AGENT,
+          'x-opencode-session': openCodeSession
         }
-      : {
+      } else {
+        headers = {
           'Content-Type': 'application/json',
           'Accept': 'text/event-stream',
-          'Authorization': `Bearer ${apiKey}`
+          'anthropic-version': '2023-06-01',
+          'x-api-key': apiKey,
+          'User-Agent': ChatProxyService.USER_AGENT
         }
+      }
+    } else if (openCode) {
+      headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream',
+        'Authorization': `Bearer ${apiKey}`,
+        'User-Agent': ChatProxyService.USER_AGENT,
+        'x-opencode-session': openCodeSession
+      }
+    } else {
+      headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'text/event-stream',
+        'Authorization': `Bearer ${apiKey}`,
+        'User-Agent': ChatProxyService.USER_AGENT
+      }
+    }
     const options: http.HttpRequestOptions = {
       method: http.RequestMethod.POST,
       header: headers,

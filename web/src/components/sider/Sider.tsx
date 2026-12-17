@@ -21,6 +21,7 @@ import { openSettings } from '../settings/settingsDialogState.js'
 import { closeMobileSider, useMobileSider } from './mobileSiderState.js'
 import { SessionActionDialog } from './SessionActionDialog.js'
 import { SessionItem } from './SessionItem.js'
+import { SiderScrollbar } from './SiderScrollbar.js'
 import { useSessionSearch } from './useSessionSearch.js'
 import styles from './Sider.module.css'
 
@@ -307,6 +308,11 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
             )
           })}
         </div>
+        <SiderScrollbar
+          listRef={listRef}
+          contentKey={`${sessions.length}:${selecting ? 1 : 0}:${matches.length}`}
+          className={androidDrawer ? styles.scrollbarMobile : undefined}
+        />
       </div>
       <div className={styles.bottom}>
         {selecting ? (

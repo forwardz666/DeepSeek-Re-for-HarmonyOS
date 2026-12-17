@@ -1,344 +1,26 @@
+/*
+ * 「服务商与模型」列表页 / 服务商详情页的布局样式。
+ * 表单字段、按钮、复选框、候选标签、设置行等一律用 ui/settingsUi.module.css 里的通用件，
+ * 这里只保留本页特有的结构：表单区、折叠展开的字段区、操作行、添加对话框列表。
+ */
+
 .panel {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 16px;
 }
 
-.hint {
-  margin: 0 0 4px;
-  color: var(--settings-muted);
-  font-size: 13px;
-  line-height: 20px;
-}
+/* ---------- 表单区（SettingsGroup 卡片里的字段块） ---------- */
 
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.field input,
-.field select {
-  box-sizing: border-box;
-  width: 100%;
-  height: 42px;
-  padding: 0 12px;
-  border: 1px solid var(--settings-line);
-  border-radius: 10px;
-  outline: none;
-  color: var(--dsw-alias-label-primary);
-  background: var(--settings-bg);
-  font: inherit;
-  font-weight: 400;
-}
-
-.field input:focus,
-.field select:focus {
-  border-color: var(--dsw-alias-brand-text);
-}
-
-.checkbox {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-}
-
-.checkbox input {
-  width: 18px;
-  height: 18px;
-  accent-color: var(--dsw-alias-brand-text);
-}
-
-.actions {
-  display: flex;
-  gap: 10px;
-  margin-top: 2px;
-}
-
-.button,
-.danger {
-  min-height: 40px;
-  padding: 0 16px;
-  border: 1px solid var(--settings-line);
-  border-radius: 10px;
-  color: var(--dsw-alias-label-primary);
-  background: var(--settings-button);
-  font: inherit;
-  font-size: 14px;
-  font-weight: 500;
-}
-
-.button:active,
-.danger:active {
-  filter: brightness(0.94);
-}
-
-.button:disabled {
-  opacity: 0.5;
-}
-
-.primary {
-  flex: 1;
-  color: #fff;
-  border-color: transparent;
-  background: var(--dsw-alias-brand-text);
-}
-
-.status {
-  margin: 0;
-  color: var(--settings-muted);
-  font-size: 13px;
-  line-height: 19px;
-}
-
-.status[data-error=''] {
-  color: var(--dsw-alias-state-error-primary, #e5484d);
-}
-
-.danger {
-  align-self: flex-start;
-  color: var(--dsw-alias-state-error-primary, #e5484d);
-}
-
-.hint[data-warning=''] {
-  color: var(--dsw-alias-state-warning-primary, #b7791f);
-}
-
-.sectionHead {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 2px;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-}
-
-.smallButton,
-.smallDanger,
-.candidate {
-  min-height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--settings-line);
-  border-radius: 9px;
-  color: var(--dsw-alias-label-primary);
-  background: var(--settings-button);
-  font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.smallButton:active,
-.smallDanger:active,
-.candidate:active {
-  filter: brightness(0.94);
-}
-
-.smallDanger {
-  color: var(--dsw-alias-state-error-primary, #e5484d);
-}
-
-.smallDanger:disabled,
-.candidate:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-
-.modelList {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.modelCard {
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-  padding: 13px;
-  border: 1px solid var(--settings-line);
-  border-radius: 12px;
-  background: var(--settings-bg);
-}
-
-.modelHead {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-}
-
-.modelIndex {
-  color: var(--settings-muted);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.modelHeadActions {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.inlineCheckbox {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 13px;
-}
-
-.inlineCheckbox input {
-  width: 17px;
-  height: 17px;
-  accent-color: var(--dsw-alias-brand-text);
-}
-
-.candidateSection {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.candidateList {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.candidate {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.providerCard {
+.formBody {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 14px;
-  border: 1px solid var(--settings-line);
-  border-radius: 14px;
-  background: var(--settings-button);
+  padding: 14px 16px 16px;
 }
 
-/* v1.0.55: settings-style collapsible provider/model hierarchy */
-.panel {
-  gap: 0;
-  padding: 0;
-}
-
-.intro {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 14px 16px 4px;
-}
-
-.sectionLabel {
-  padding: 16px 16px 7px;
-  color: var(--settings-muted);
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 400;
-}
-
-.providerList {
-  display: flex;
-  flex-direction: column;
-}
-
-.providerCard {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
-.providerCard + .providerCard {
-  border-top: 1px solid var(--settings-line);
-}
-
-.providerCard + .providerCard .providerSummary {
-  padding-top: 14px;
-}
-
-.providerSummary {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 0;
-  padding: 10px 16px 5px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  user-select: none;
-}
-
-.providerSummary:active {
-  background: var(--settings-button);
-}
-
-.providerSummaryMain {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-}
-
-.providerName {
-  overflow: hidden;
-  color: var(--dsw-alias-label-primary);
-  font-size: 16px;
-  line-height: 22px;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.providerMeta {
-  overflow: hidden;
-  color: var(--settings-muted);
-  font-size: 12px;
-  line-height: 17px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.chevron {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  color: var(--settings-muted);
-  font-size: 20px;
-  line-height: 18px;
-  transform: rotate(0deg);
-  transition: transform 160ms;
-}
-
-.chevron[data-open=''] {
-  transform: rotate(90deg);
-}
-
-.providerBody {
+/* 设置行展开后的字段区（模型编辑 / 添加模型 / 高级设置） */
+.rowBody {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -346,188 +28,171 @@
   border-top: 1px solid var(--settings-line);
 }
 
-.deepseekModelRow {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 46px;
-  padding: 0 2px;
-  border-top: 1px solid var(--settings-line);
-}
-
-.deepseekModelRow input {
-  width: 18px;
-  height: 18px;
-  flex: 0 0 18px;
-  accent-color: var(--dsw-alias-brand-text);
-}
-
-.deepseekModelMain {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-}
-
-.subLabel {
-  color: var(--settings-muted);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.modelList {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  overflow: hidden;
-  border: 1px solid var(--settings-line);
-  border-radius: 12px;
-  background: var(--settings-bg);
-}
-
-.modelGroup + .modelGroup {
-  border-top: 1px solid var(--settings-line);
-}
-
-.modelGroup + .modelGroup .modelSummary {
-  padding-top: 13px;
-}
-
-.modelSummary {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 0;
-  padding: 8px 12px 5px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-  user-select: none;
-}
-
-.modelSummary:active {
-  background: var(--settings-button);
-}
-
-.modelSummaryMain {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.modelName {
-  overflow: hidden;
-  color: var(--dsw-alias-label-primary);
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.modelMeta {
-  overflow: hidden;
-  color: var(--settings-muted);
-  font-size: 12px;
-  line-height: 17px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.modelStatus {
-  flex: 0 0 auto;
-  color: var(--settings-muted);
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.modelStatus[data-enabled=''] {
-  color: #22c55e;
-}
-
-.modelBody {
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-  padding: 12px;
-  border-top: 1px solid var(--settings-line);
-  background: var(--settings-card);
-}
-
-.modelBodyActions {
-  display: flex;
-  justify-content: flex-end;
-}
-
-.providerActions {
+.actionsRow {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 9px;
-  padding-top: 2px;
+  gap: 8px;
 }
 
-.addProviderRow {
-  box-sizing: border-box;
-  width: 100%;
-  min-height: 52px;
-  padding: 0 16px;
-  border: 0;
-  border-top: 1px solid var(--settings-line);
-  background: transparent;
-  color: var(--dsw-alias-brand-text);
-  font: inherit;
-  font-size: 15px;
-  font-weight: 500;
-  text-align: start;
+.candidateSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.addProviderRow:active {
-  background: var(--settings-button);
+.candidateHint {
+  margin: 0;
+  color: var(--settings-muted);
+  font-size: 13px;
+  line-height: 20px;
 }
 
-.defaultSection {
-  margin-top: 10px;
-  border-top: 1px solid var(--settings-line);
-}
+/* ---------- 新会话默认模型 ---------- */
 
 .defaultBody {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 0 16px 16px;
+  gap: 14px;
+  padding: 14px 16px 16px;
 }
+
+/* ---------- 保存区 ---------- */
 
 .saveSection {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 16px;
-  border-top: 1px solid var(--settings-line);
+  padding: 0 4px;
 }
 
 .saveActions {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 
-.saveActions .button {
+/* ---------- 添加服务商对话框 ---------- */
+
+.catalogSection {
+  margin: 12px 0 4px;
+  color: var(--settings-muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.addList {
+  display: flex;
+  flex-direction: column;
+  margin: 0 0 12px;
+}
+
+.addItem {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   width: 100%;
-  flex: none;
+  padding: 10px 0;
+  border: 0;
+  border-bottom: 1px solid var(--settings-line);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
 }
 
-.field input:disabled,
-.field select:disabled {
-  opacity: 0.62;
-  cursor: default;
+.addItem:last-child {
+  border-bottom: 0;
+}
+
+.addItemMain {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.addItemName {
+  overflow: hidden;
+  font-size: 15px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.addItemMeta {
+  overflow: hidden;
+  color: var(--settings-muted);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dialogFields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.dialogHint {
+  margin: 0 0 10px;
+  color: var(--settings-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.dialogHint[data-warning=''] {
+  color: var(--dsw-static-amber-600);
+}
+
+.modelPickList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 26vh;
+  overflow-y: auto;
+  margin: 0 0 6px;
+}
+
+.modelPickRow {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+}
+
+.modelPickRow input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
+  accent-color: var(--dsw-alias-brand-text);
+}
+
+.modelPickMain {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.modelPickName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modelPickMeta {
+  color: var(--settings-muted);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.pickToolbar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
 }

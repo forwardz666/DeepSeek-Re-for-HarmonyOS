@@ -33,6 +33,13 @@ body {
 
   --scroll-color: rgba(0, 0, 0, 0.08);
   --scroll-color-hover: rgba(0, 0, 0, 0.15);
+
+  /* 设置页统一配色：移动端整页设置与桌面弹窗里的设置共用同一套变量 */
+  --settings-bg: #f8f8f8;
+  --settings-card: #fff;
+  --settings-muted: #8c9097;
+  --settings-button: #ebebeb;
+  --settings-line: #ececec;
 }
 
 body.dark {
@@ -42,6 +49,12 @@ body.dark {
 body[data-ds-dark-theme] {
   --scroll-color: rgba(255, 255, 255, 0.15);
   --scroll-color-hover: rgba(255, 255, 255, 0.24);
+
+  --settings-bg: #161616;
+  --settings-card: #242424;
+  --settings-muted: #a1a1a4;
+  --settings-button: #303030;
+  --settings-line: #353535;
 }
 
 body.change-theme *,

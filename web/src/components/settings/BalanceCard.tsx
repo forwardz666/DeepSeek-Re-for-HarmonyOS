@@ -3,7 +3,7 @@ import { useTranslate } from '../../i18n/index.js'
 import { formatMoney, type Balance } from '../../services/api/balance.js'
 import { fetchBalance } from '../../services/api/balance.js'
 import { useSettings } from '../../services/settings.js'
-import styles from './UsagePanel.module.css'
+import styles from './BalanceCard.module.css'
 
 /** 余额显示块，嵌在「账户」分组顶部：展示总额、赠金与充值三项 */
 export const BalanceCard = () => {

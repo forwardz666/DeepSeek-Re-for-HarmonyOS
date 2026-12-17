@@ -1,10 +1,13 @@
-.section {
-  flex: none;
-  margin: 0 24px;
-  padding: 12px;
-  border: 1px solid var(--dsw-alias-border-base, #e5e5e5);
-  border-radius: 12px;
-  background: var(--dsw-alias-bg-base, #fff);
+/*
+ * 开发者诊断面板：嵌在设置页「数据 → 开发者诊断」的卡片里。
+ * 配色统一走全局 --settings-* 变量，与其它设置页一致。
+ */
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px 16px;
 }
 
 .head {
@@ -14,109 +17,52 @@
   gap: 8px;
 }
 
-.titleButton {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1;
-  min-width: 0;
-  padding: 0;
-  border: none;
-  background: transparent;
-  font-size: 14px;
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-}
-
-.chevron {
-  display: inline-block;
-  flex: none;
-  font-size: 16px;
-  line-height: 1;
-  transition: transform 0.15s ease;
-}
-
-.chevron[data-open] {
-  transform: rotate(90deg);
-}
-
-.title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .count {
-  flex: none;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--dsw-alias-label-tertiary, #7d7f85);
-}
-
-.button {
-  flex: none;
-  padding: 4px 10px;
-  border: 1px solid var(--dsw-alias-border-base, #e5e5e5);
-  border-radius: 8px;
-  background: transparent;
-  font-size: 12px;
-  cursor: pointer;
+  color: var(--settings-muted);
+  font-size: 13px;
+  line-height: 18px;
 }
 
 .hint {
-  margin: 6px 0 0;
+  margin: 0;
+  color: var(--settings-muted);
   font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-tertiary, #7d7f85);
+  line-height: 18px;
 }
 
 .renderStat {
-  margin-top: 4px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--dsw-alias-fill-tertiary, #f5f5f6);
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--settings-bg);
+  color: var(--dsw-alias-label-secondary);
   font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-secondary, #5b5d63);
-}
-
-.body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 8px;
-}
-
-.hidden {
-  display: none;
+  line-height: 18px;
 }
 
 .empty {
   margin: 0;
+  color: var(--settings-muted);
   font-size: 13px;
-  color: var(--dsw-alias-label-tertiary, #7d7f85);
+  line-height: 19px;
 }
 
-.card {
+.entry {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px;
-  border-radius: 10px;
-  background: var(--dsw-alias-fill-tertiary, #f5f5f6);
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--settings-bg);
 }
 
-.cardHead {
+.entryHead {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
 }
 
-.cardTitle {
+.entryTime {
   font-size: 13px;
   font-weight: 600;
 }
@@ -124,29 +70,37 @@
 .badge {
   padding: 2px 8px;
   border-radius: 999px;
+  background: var(--settings-button);
+  color: var(--settings-muted);
   font-size: 11px;
-  background: var(--dsw-alias-fill-secondary, #e5e5e5);
-  color: var(--dsw-alias-label-secondary, #5b5d63);
+  line-height: 16px;
 }
 
-.badge[data-ok] {
+.badge[data-ok=''] {
   background: #dcf5e3;
   color: #0f7a3d;
 }
 
-.row {
+.badge[data-error=''] {
+  background: rgb(236 19 19 / 12%);
+  color: var(--dsw-static-red-600);
+}
+
+.field {
   display: flex;
   gap: 8px;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 18px;
 }
 
-.rowLabel {
+.fieldLabel {
   flex: none;
-  color: var(--dsw-alias-label-tertiary, #7d7f85);
+  min-width: 56px;
+  color: var(--settings-muted);
 }
 
-.rowValue {
+.fieldValue {
+  min-width: 0;
   word-break: break-all;
 }
 
@@ -154,23 +108,23 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  margin-top: 4px;
   padding-top: 6px;
-  border-top: 1px dashed var(--dsw-alias-border-base, #e5e5e5);
+  border-top: 1px dashed var(--settings-line);
 }
 
 .roundHead {
+  color: var(--dsw-alias-label-secondary);
   font-size: 11px;
-  color: var(--dsw-alias-label-secondary, #5b5d63);
+  line-height: 16px;
 }
 
 .frame {
   max-height: 160px;
   margin: 0;
-  padding: 6px;
+  padding: 6px 8px;
   overflow: auto;
-  border-radius: 6px;
-  background: var(--dsw-alias-bg-base, #fff);
+  border-radius: 8px;
+  background: var(--settings-card);
   font-size: 11px;
   line-height: 1.4;
   white-space: pre-wrap;

@@ -28,7 +28,8 @@ type AndroidBridge = {
     endpoint: string,
     format: string,
     body: string,
-    providerId?: string
+    providerId?: string,
+    sessionId?: string
   ) => string | null
   cancelChatRequest: (id: string) => void
   /** 打开 ArkUI 原生模型选择面板；items 为 JSON 字符串。 */

@@ -208,6 +208,10 @@ export type MessageUsage = {
   cache_read_input_tokens: number
   /** message_start 中为 0，message_delta 中为全轮累计值 */
   output_tokens: number
+  /** 推理 token（部分供应商单独报告，如 OpenAI 的 completion_tokens_details.reasoning_tokens） */
+  reasoning_tokens?: number
+  /** 服务商没有报告用量时按字符数估算的 token（界面单独标注为估算） */
+  estimated?: boolean
   /** 仅当 message_delta 中有对外输出的搜索结果块时出现 */
   server_tool_use?: { web_search_requests: number; tool_search: number }
 }

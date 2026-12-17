@@ -222,6 +222,32 @@ export const isExternalApiConfigured = (config: ChatConfig): boolean =>
 export const isExternalApiReady = (config: ChatConfig): boolean =>
   isExternalApiConfigured(config) && config.apiKey.trim() !== ''
 
+/**
+ * 把「只填了 base URL」的接口地址补全为具体请求地址。
+ *
+ * 部分服务商（如 OpenCode Go）文档给的 Base URL 是 `.../openai/v1`，
+ * 请求时要接 `/chat/completions`（Responses/Messages 同理）。已填完整
+ * 接口地址或路径不是 `/v1` 结尾时保持原样，避免误改自定义路径。
+ */
+export const resolveChatEndpoint = (endpoint: string, format: ChatApiFormat): string => {
+  try {
+    const url = new URL(endpoint)
+    const path = trimTrailingSlash(url.pathname)
+    if (/\/(?:chat\/completions|responses|messages)$/i.test(path)) {
+      return endpoint
+    }
+    if (!/\/v1$/i.test(path)) {
+      return endpoint
+    }
+    const suffix =
+      format === 'chat' ? '/chat/completions' : format === 'responses' ? '/responses' : '/messages'
+    url.pathname = `${path}${suffix}`
+    return url.toString()
+  } catch {
+    return endpoint
+  }
+}
+
 /** 推导 GET /models 时剥离的接口路径后缀，大小写不敏感。 */
 const CHAT_ENDPOINT_SUFFIX = /\/(?:chat\/completions|responses|messages)$/i
 

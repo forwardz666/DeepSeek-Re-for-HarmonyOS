@@ -1,101 +1,27 @@
-/* 余额卡片与用量面板：嵌在设置页里，复用页面的 --settings-* 变量 */
+/*
+ * 用量面板：嵌在设置页「用量统计」里。
+ * 配色统一走全局 --settings-* 变量；指标卡用 --settings-bg 做浅底。
+ */
 
-.balance {
-  display: block;
-  width: 100%;
-  padding: 14px 16px 16px;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: start;
-
-  &:active {
-    background: var(--settings-button);
-  }
-}
-
-.balanceTop {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.balanceLabel {
+.empty {
+  margin: 0;
+  padding: 14px 16px;
   color: var(--settings-muted);
   font-size: 13px;
-  line-height: 18px;
+  line-height: 19px;
 }
 
-.balanceAmount {
-  font-size: 22px;
-  line-height: 28px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
+.tabBar {
+  margin-bottom: 16px;
 }
 
-.balanceDetail {
-  display: flex;
-  gap: 16px;
-  margin-top: 4px;
-  color: var(--settings-muted);
-  font-size: 12px;
-  line-height: 18px;
-  font-variant-numeric: tabular-nums;
-}
+/* ---------- 总览 ---------- */
 
-.balanceError {
-  margin-top: 6px;
-  color: var(--dsw-static-red-600);
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.balanceWarn {
-  margin-top: 6px;
-  color: var(--dsw-static-amber-600);
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.panel {
-  padding: 4px 0 0;
-}
-
-.tabs {
-  display: flex;
-  gap: 6px;
-  margin: 0 16px 14px;
-  padding: 3px;
-  border-radius: 10px;
-  background: var(--settings-button);
-}
-
-.tab {
-  flex: 1;
-  padding: 6px 0;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--settings-muted);
-  font: inherit;
-  font-size: 13px;
-  line-height: 18px;
-  cursor: pointer;
-
-  &[data-active] {
-    background: var(--settings-card);
-    color: var(--dsw-alias-label-primary);
-    font-weight: 500;
-  }
-}
-
-.cards {
+.metrics {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
-  margin: 0 16px 14px;
+  padding: 14px 16px 6px;
 }
 
 .metric {
@@ -121,15 +47,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* 对话与语音用不同颜色区分：对话品牌蓝，语音绿（theme.css 里只到 green-500） */
-.metricValue[data-kind='chat'] {
-  color: var(--dsw-static-blue-600);
-}
-
-.metricValue[data-kind='speech'] {
-  color: var(--dsw-static-green-500);
-}
-
 .metricSub {
   overflow: hidden;
   color: var(--settings-muted);
@@ -140,7 +57,7 @@
 }
 
 .breakdown {
-  margin: 0 16px;
+  margin: 8px 16px 0;
   border-top: 1px solid var(--settings-line);
 }
 
@@ -152,78 +69,234 @@
   font-size: 13px;
   line-height: 19px;
   font-variant-numeric: tabular-nums;
-
-  span:first-child {
-    color: var(--settings-muted);
-  }
 }
 
-.sectionTitle {
-  margin: 18px 16px 8px;
+.breakdownRow span:first-child {
   color: var(--settings-muted);
-  font-size: 13px;
-  line-height: 18px;
-  font-weight: 400;
 }
 
-.chart {
+/* ---------- 趋势 ---------- */
+
+.trendLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 12px 16px 0;
+}
+
+.trendLegendItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--settings-muted);
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.trendSwatch {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.trendLegendName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trend {
   display: flex;
   align-items: flex-end;
   gap: 2px;
-  height: 72px;
-  margin: 0 16px;
-  padding-bottom: 18px;
-  position: relative;
+  height: 96px;
+  padding: 12px 16px 0;
 }
 
-.barSlot {
+.trendSlot {
   display: flex;
   flex: 1;
   align-items: flex-end;
   height: 100%;
+  min-width: 0;
 }
 
-.bar {
+/* 单根柱内按系列纵向堆叠：子段按 token 数占比分配高度（flex-grow） */
+.trendBar {
+  display: flex;
+  flex-direction: column-reverse;
   width: 100%;
   min-height: 0;
+  overflow: hidden;
   border-radius: 2px 2px 0 0;
   background: var(--dsw-static-blue-400);
 }
 
-.chartAxis {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
+.trendBar[data-empty] {
+  height: 2px;
+  background: var(--settings-line);
+}
+
+.trendSeg {
+  display: block;
+  flex-basis: 0;
+  flex-shrink: 1;
+  width: 100%;
+  min-height: 1px;
+}
+
+.trendAxis {
   display: flex;
   justify-content: space-between;
+  padding: 4px 16px 14px;
   color: var(--settings-muted);
   font-size: 10px;
   line-height: 14px;
 }
 
-.note {
-  margin: 14px 16px 0;
-  color: var(--settings-muted);
-  font-size: 12px;
+/* ---------- 分布 / 最近请求 ---------- */
+
+.tabWrap {
+  padding: 12px 16px 8px;
+}
+
+.bucketList {
+  display: flex;
+  flex-direction: column;
+}
+
+.bucketRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 16px;
+  border-top: 1px solid var(--settings-line);
+  font-size: 13px;
   line-height: 19px;
 }
 
-.clearButton {
-  display: block;
-  width: calc(100% - 32px);
-  margin: 18px 16px 0;
-  padding: 11px 0;
-  border: 0;
-  border-radius: 12px;
-  background: var(--settings-button);
-  color: var(--dsw-static-red-600);
-  font: inherit;
-  font-size: 14px;
-  line-height: 20px;
-  cursor: pointer;
+.bucketRow:first-child {
+  border-top: 0;
+}
 
-  &:active {
-    opacity: 0.7;
-  }
+.bucketName {
+  flex: 1;
+  min-width: 0;
+}
+
+.bucketMeta {
+  flex: none;
+  min-width: 0;
+  color: var(--settings-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 估算用量标记（服务商未报告 usage，按字符数估算） */
+.estimatedTag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--settings-line);
+  color: var(--settings-muted);
+  font-size: 10px;
+  line-height: 15px;
+  vertical-align: middle;
+}
+
+.requestRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 16px;
+  border-top: 1px solid var(--settings-line);
+}
+
+.requestRow:first-child {
+  border-top: 0;
+}
+
+.requestMain {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.requestStatus {
+  flex: none;
+  color: var(--settings-muted);
+  font-size: 12px;
+}
+
+.requestStatus[data-status='failed'] {
+  color: var(--dsw-static-red-600);
+}
+
+.requestStatus[data-status='completed'] {
+  color: var(--dsw-static-green-500);
+}
+
+/* ---------- 活跃日历 ---------- */
+
+.calendarWrap {
+  padding: 14px 16px 14px;
+}
+
+.calendar {
+  display: flex;
+  gap: 3px;
+}
+
+.calendarWeek {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.calendarCell {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: 3px;
+  background: var(--settings-line);
+}
+
+.calendarCell[data-level='1'] {
+  background: var(--dsw-static-blue-100);
+}
+
+.calendarCell[data-level='2'] {
+  background: var(--dsw-static-blue-300);
+}
+
+.calendarCell[data-level='3'] {
+  background: var(--dsw-static-blue-400);
+}
+
+.calendarCell[data-level='4'] {
+  background: var(--dsw-static-blue-500);
+}
+
+.calendarMeta {
+  margin: 10px 0 0;
+  color: var(--settings-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* ---------- 底部操作 ---------- */
+
+.clearRow {
+  display: flex;
+  margin: 18px 16px 0;
 }

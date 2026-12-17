@@ -103,7 +103,45 @@
   margin: 0 -2px;
   padding: 0 2px;
   overflow-y: auto;
-  scrollbar-color: var(--scroll-color) transparent;
+  /* 原生滚动条太细、在触摸屏上拖不动：隐藏掉，改用下面的自定义滚动条 */
+  scrollbar-width: none;
+}
+
+.list::-webkit-scrollbar {
+  display: none;
+}
+
+/* 侧边栏历史列表的自定义滚动条：覆盖在列表右侧，命中区 20px，拇指可拖动 */
+.scrollbar {
+  position: absolute;
+  top: 2px;
+  right: 0;
+  bottom: 2px;
+  z-index: 24;
+  box-sizing: border-box;
+  width: 20px;
+  padding: 0 2px 0 10px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.scrollThumb {
+  width: 100%;
+  min-height: 36px;
+  border-radius: 5px;
+  background: var(--scroll-color-hover, rgba(0, 0, 0, 0.15));
+  transition: background-color 120ms ease;
+}
+
+.scrollbar[data-dragging] .scrollThumb,
+.scrollbar:active .scrollThumb {
+  background: var(--scroll-color-hover, rgba(0, 0, 0, 0.15));
+  filter: brightness(0.82);
+}
+
+/* 移动端抽屉：顶部有「多选」按钮，滚动条从它下方开始，避免挡住点击 */
+.scrollbarMobile {
+  top: 44px;
 }
 
 .section {

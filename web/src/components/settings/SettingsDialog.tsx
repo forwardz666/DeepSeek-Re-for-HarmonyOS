@@ -1,6 +1,6 @@
 import clsx from 'clsx'
 import { android, saveAndroidHistory } from '../../app/android.js'
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   IconDarkOutline16,
   IconDataOutline16,
@@ -37,6 +37,7 @@ import { Select } from '../base/Select.js'
 import { showToast } from '../base/toastState.js'
 import { ProfileIcon } from './ProfileAvatar.js'
 import { ExternalApiSettings } from './ExternalApiSettings.js'
+import { useProviderDraft } from './external/draftStore.js'
 import { closeSettings, useSettingsDialog, type SettingsSection } from './settingsDialogState.js'
 import styles from './Settings.module.css'
 
@@ -61,6 +62,10 @@ const sections: { value: SettingsSection; label: TranslationKey; icon: ReactNode
 
 const SettingsContent = () => {
   const t = useTranslate()
+  // 打开设置时按当前服务商目录重建编辑草稿（与移动端设置页一致）
+  useEffect(() => {
+    useProviderDraft.getState().reset(useSettings.getState().chatCatalog)
+  }, [])
   // 打开时按调用方指定的分组选中，之后在弹窗内切换
   const [section, setSection] = useState<SettingsSection>(() => {
     const requested = useSettingsDialog.getState().section

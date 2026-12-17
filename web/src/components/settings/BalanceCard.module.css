@@ -1,0 +1,68 @@
+/* 余额卡片：嵌在设置页「账户」分组顶部；颜色沿用全局 --settings-* 变量 */
+
+.balance {
+  display: block;
+  width: 100%;
+  padding: 14px 16px 16px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+
+.balance:active {
+  background: var(--settings-button);
+}
+
+.balanceTop {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.balanceLabel {
+  color: var(--settings-muted);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.balanceAmount {
+  font-size: 22px;
+  line-height: 28px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.balanceDetail {
+  display: flex;
+  gap: 16px;
+  margin-top: 4px;
+  color: var(--settings-muted);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.balanceError {
+  margin-top: 6px;
+  color: var(--dsw-static-red-600);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.balanceWarn {
+  margin-top: 6px;
+  color: var(--dsw-static-amber-600);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.note {
+  margin: 0;
+  padding: 14px 16px;
+  color: var(--settings-muted);
+  font-size: 13px;
+  line-height: 20px;
+}

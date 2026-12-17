@@ -39,7 +39,7 @@ type SummaryInput = {
 }
 
 export const createContextSummarizer =
-  (apiKey: string, signal: AbortSignal, config: ChatConfig = DEFAULT_CHAT_CONFIG) =>
+  (apiKey: string, signal: AbortSignal, config: ChatConfig = DEFAULT_CHAT_CONFIG, sessionId?: string) =>
   async ({ previous, excerpts, focus, file }: SummaryInput): Promise<string | null> => {
     const material = JSON.stringify({ previous, excerpts, focus })
     const text: TextBlockParam = { type: 'text', text: material }
@@ -52,7 +52,7 @@ export const createContextSummarizer =
       messages: [{ role: 'user', content: file ? [file, text] : material }],
       thinking: { type: 'disabled' },
     }
-    const events = streamChatMessage(config, apiKey, body, signal)
+    const events = streamChatMessage(config, apiKey, body, signal, undefined, sessionId)
     for await (const event of events) {
       if (event.type === 'content_block_start' && event.content_block.type === 'text') {
         summary += event.content_block.text

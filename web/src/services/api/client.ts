@@ -1,7 +1,7 @@
 import { android } from '../../app/android.js'
 import { translate, type TranslationMessage } from '../../i18n/index.js'
 import { diagBegin, type DiagFrame, type DiagHandle } from '../diagStore.js'
-import { CHAT_API_PATHS, type ChatConfig } from './chatConfig.js'
+import { CHAT_API_PATHS, resolveChatEndpoint, type ChatConfig } from './chatConfig.js'
 import {
   openAIRequest,
   readOpenAIFrame,
@@ -30,6 +30,30 @@ export const API_ORIGIN = __API_ORIGIN__
 const ANTHROPIC_BASE_URL = `${API_ORIGIN}/anthropic/v1`
 /** 引用 Files API 上传的图片、调用 Anthropic 兼容 Files API 时必须携带 */
 const FILES_BETA = 'files-api-2025-04-14'
+
+/**
+ * OpenCode Go（opencode.ai）要求每个对话的请求带稳定的 x-opencode-session 头，
+ * 否则会返回「Request is missing x-opencode-session and cannot be routed efficiently」。
+ * 仅对 opencode.ai 的地址发送，避免影响其它服务商。
+ */
+const DEFAULT_OPENCODE_SESSION = `dsr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+
+const isOpenCodeEndpoint = (endpoint: string): boolean => {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase()
+    return host === 'opencode.ai' || host.endsWith('.opencode.ai')
+  } catch {
+    return false
+  }
+}
+
+const openCodeHeaders = (
+  endpoint: string,
+  sessionId?: string
+): Record<string, string> =>
+  isOpenCodeEndpoint(endpoint)
+    ? { 'x-opencode-session': sessionId && sessionId !== '' ? sessionId : DEFAULT_OPENCODE_SESSION }
+    : {}
 
 export type ApiErrorKind =
   /** 非 2xx 响应 */
@@ -281,6 +305,8 @@ async function* readStreamPayloads(response: Response, signal: AbortSignal, tag 
 }
 
 async function* readAnthropicStream(response: Response, signal: AbortSignal) {
+  /** message_start 给输入与缓存，message_delta 可能只给输出：合并后再下发，避免覆盖丢字段 */
+  let usage: MessageUsage | undefined
   for await (const frame of readStreamPayloads(response, signal)) {
     if (frame.done) {
       break
@@ -296,9 +322,16 @@ async function* readAnthropicStream(response: Response, signal: AbortSignal) {
         typeof error?.type === 'string' ? error.type : undefined
       )
     }
-    const event = readMessageEvent(payload)
-    if (!event) {
+    const raw = readMessageEvent(payload)
+    if (!raw) {
       continue
+    }
+    let event = raw
+    if (raw.type === 'message_start') {
+      usage = mergeUsage(usage, raw.message.usage)
+    } else if (raw.type === 'message_delta') {
+      usage = mergeUsage(usage, raw.usage)
+      event = usage ? { ...raw, usage } : raw
     }
     yield event
     if (event.type === 'message_stop') {
@@ -338,7 +371,8 @@ const openAndroidChat = (
   config: ChatConfig,
   body: string,
   signal: AbortSignal,
-  diag?: DiagHandle
+  diag?: DiagHandle,
+  sessionId?: string
 ) => {
   /** 记录原生桥投递节奏，判断「一口气输出」出在桥还是渲染 */
   const diagDataPace = (bytes: number): void => {
@@ -423,7 +457,8 @@ const openAndroidChat = (
     config.endpoint,
     config.format,
     body,
-    config.providerId ?? ''
+    config.providerId ?? '',
+    sessionId ?? ''
   )
   if (!id) {
     fail(new ApiError('protocol', { key: 'advancedConnectionChanged' }))
@@ -436,43 +471,53 @@ export const streamChatMessage = (
   apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  toolExecutor?: ClientToolExecutor
+  toolExecutor?: ClientToolExecutor,
+  sessionId?: string
 ) => {
   if (config.endpoint) {
+    // 服务商地址可能只填了 base URL（如 OpenCode Go 的 .../openai/v1），
+    // 这里按协议格式补全 /chat/completions、/responses 或 /messages。
+    const targetConfig: ChatConfig = {
+      ...config,
+      endpoint: resolveChatEndpoint(config.endpoint, config.format),
+    }
     if (toolExecutor && body.search) {
       // 工具循环是第三方 API 最易出问题的路径（正文形态多变 + 多轮往返），
       // 统一记录一次请求的关键现场，供设置页「开发者诊断」查看。
       const diag = diagBegin({
-        endpoint: config.endpoint,
-        format: config.format,
-        toolProtocol: config.toolProtocol ?? 'none',
+        endpoint: targetConfig.endpoint,
+        format: targetConfig.format,
+        toolProtocol: targetConfig.toolProtocol ?? 'none',
         model: body.model,
         stream: true,
         hasTools: true,
       })
-      if (config.format === 'responses' && config.toolProtocol === 'openai-responses') {
+      if (targetConfig.format === 'responses' && targetConfig.toolProtocol === 'openai-responses') {
         return withDiagFinish(
-          streamResponsesWithTools(config, body, signal, toolExecutor, diag),
+          streamResponsesWithTools(targetConfig, body, signal, toolExecutor, diag, sessionId),
           diag
         )
       }
-      if (config.format === 'chat' && config.toolProtocol === 'openai-chat') {
-        return withDiagFinish(streamChatWithTools(config, body, signal, toolExecutor, diag), diag)
-      }
-      if (config.format === 'messages' && config.toolProtocol === 'anthropic-messages') {
+      if (targetConfig.format === 'chat' && targetConfig.toolProtocol === 'openai-chat') {
         return withDiagFinish(
-          streamAnthropicWithTools(config, body, signal, toolExecutor, diag),
+          streamChatWithTools(targetConfig, body, signal, toolExecutor, diag, sessionId),
+          diag
+        )
+      }
+      if (targetConfig.format === 'messages' && targetConfig.toolProtocol === 'anthropic-messages') {
+        return withDiagFinish(
+          streamAnthropicWithTools(targetConfig, body, signal, toolExecutor, diag, sessionId),
           diag
         )
       }
     }
-    return streamCompatibleMessage(config, body, signal, false)
+    return streamCompatibleMessage(targetConfig, body, signal, false, sessionId)
   }
   if (config.format === 'messages') {
     return streamMessage(apiKey, body, signal)
   }
   const endpoint = `${API_ORIGIN}${CHAT_API_PATHS[config.format]}`
-  return streamCompatibleMessage({ ...config, endpoint, apiKey }, body, signal, true)
+  return streamCompatibleMessage({ ...config, endpoint, apiKey }, body, signal, true, sessionId)
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -481,6 +526,91 @@ const isString = (value: unknown): value is string => typeof value === 'string'
 const asString = (value: unknown) => (typeof value === 'string' ? value : undefined)
 const record = (value: unknown): Record<string, unknown> =>
   isRecord(value) ? value : {}
+
+/**
+ * 合并同一轮里的多次 usage 报告：Anthropic 的 message_start 带输入/缓存，
+ * message_delta 带累计输出，两者各取非零字段。
+ */
+const mergeUsage = (
+  base: MessageUsage | undefined,
+  next: MessageUsage | undefined
+): MessageUsage | undefined => {
+  if (!next) {
+    return base
+  }
+  if (!base) {
+    return { ...next }
+  }
+  const merged: MessageUsage = {
+    input_tokens: next.input_tokens || base.input_tokens,
+    cache_creation_input_tokens:
+      next.cache_creation_input_tokens || base.cache_creation_input_tokens,
+    cache_read_input_tokens: next.cache_read_input_tokens || base.cache_read_input_tokens,
+    output_tokens: Math.max(base.output_tokens, next.output_tokens),
+  }
+  const reasoning = Math.max(base.reasoning_tokens ?? 0, next.reasoning_tokens ?? 0)
+  if (reasoning > 0) {
+    merged.reasoning_tokens = reasoning
+  }
+  const serverToolUse = next.server_tool_use ?? base.server_tool_use
+  if (serverToolUse) {
+    merged.server_tool_use = serverToolUse
+  }
+  return merged
+}
+
+/** 多轮工具调用的 usage 相加（每轮是独立一次请求） */
+const addUsage = (
+  total: MessageUsage | undefined,
+  round: MessageUsage | undefined
+): MessageUsage | undefined => {
+  if (!round) {
+    return total
+  }
+  if (!total) {
+    return { ...round }
+  }
+  const sum: MessageUsage = {
+    input_tokens: total.input_tokens + round.input_tokens,
+    cache_creation_input_tokens: total.cache_creation_input_tokens + round.cache_creation_input_tokens,
+    cache_read_input_tokens: total.cache_read_input_tokens + round.cache_read_input_tokens,
+    output_tokens: total.output_tokens + round.output_tokens,
+  }
+  const reasoning = (total.reasoning_tokens ?? 0) + (round.reasoning_tokens ?? 0)
+  if (reasoning > 0) {
+    sum.reasoning_tokens = reasoning
+  }
+  return sum
+}
+
+/** Anthropic 原始事件里的 usage（input_tokens / output_tokens / cache_*） */
+const readAnthropicUsage = (value: unknown): MessageUsage | undefined => {
+  if (!isRecord(value)) {
+    return undefined
+  }
+  const num = (key: string): number => {
+    const field = value[key]
+    return typeof field === 'number' && Number.isFinite(field) ? field : 0
+  }
+  const input = num('input_tokens')
+  const output = num('output_tokens')
+  const cacheRead = num('cache_read_input_tokens')
+  const cacheWrite = num('cache_creation_input_tokens')
+  if (input === 0 && output === 0 && cacheRead === 0 && cacheWrite === 0) {
+    return undefined
+  }
+  const usage: MessageUsage = {
+    input_tokens: input,
+    cache_creation_input_tokens: cacheWrite,
+    cache_read_input_tokens: cacheRead,
+    output_tokens: output,
+  }
+  const reasoning = num('reasoning_tokens')
+  if (reasoning > 0) {
+    usage.reasoning_tokens = reasoning
+  }
+  return usage
+}
 
 const WEB_SEARCH_TOOL = {
   type: 'function',
@@ -804,7 +934,8 @@ async function* streamResponsesWithTools(
   body: CreateMessageRequest,
   signal: AbortSignal,
   executeTools: ClientToolExecutor,
-  diag?: DiagHandle
+  diag?: DiagHandle,
+  sessionId?: string
 ): AsyncGenerator<MessageStreamEvent> {
   const endpoint = config.endpoint
   const initial = openAIRequest('responses', body, false, config.supportsThinking) as Record<
@@ -817,7 +948,7 @@ async function* streamResponsesWithTools(
   const send = async (payload: Record<string, unknown>) => {
     const serialized = JSON.stringify(payload)
     if (android) {
-      const native = openAndroidChat(android, config, serialized, signal, diag)
+      const native = openAndroidChat(android, config, serialized, signal, diag, sessionId)
       return { response: await native.response, close: native.close }
     }
     const response = await request(endpoint, {
@@ -826,6 +957,7 @@ async function* streamResponsesWithTools(
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
         ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+        ...openCodeHeaders(endpoint, sessionId),
       },
       body: serialized,
       credentials: 'omit',
@@ -838,6 +970,8 @@ async function* streamResponsesWithTools(
   // 全程共享一个块序列：思考/正文跨轮连续，index 单调递增，
   // 避免每轮重建导致块断裂、覆盖（表现为「思考和正文混在一起」）。
   const blocks = new StreamingTextBlocks()
+  // 多轮工具调用的 usage 合计（记入用量统计）
+  let totalUsage: MessageUsage | undefined
 
   while (round <= MAX_TOOL_ROUNDS + 1) {
     const payload: Record<string, unknown> = {
@@ -851,6 +985,7 @@ async function* streamResponsesWithTools(
     const calls = new Map<string, ResponsesToolCall>()
     let complete = false
     let frameCount = 0
+    let roundUsage: MessageUsage | undefined
     try {
       if (!response.ok) {
         throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
@@ -875,6 +1010,9 @@ async function* streamResponsesWithTools(
         }
         if (packet.eventName === 'error') {
           throw new ApiError('stream', packet.data)
+        }
+        if (frame.usage) {
+          roundUsage = mergeUsage(roundUsage, frame.usage)
         }
         if (frame.tool) {
           mergeToolFrame(calls, frame.tool)
@@ -922,6 +1060,7 @@ async function* streamResponsesWithTools(
     if (!complete && frameCount === 0) {
       throw new ApiError('interrupted', '')
     }
+    totalUsage = addUsage(totalUsage, roundUsage)
 
     const toolCalls = [...calls.values()]
     if (toolCalls.length === 0) {
@@ -930,6 +1069,7 @@ async function* streamResponsesWithTools(
       yield {
         type: 'message_delta',
         delta: { stop_reason: 'end_turn', stop_sequence: null },
+        ...(totalUsage ? { usage: totalUsage } : {}),
       }
       yield { type: 'message_stop' }
       return
@@ -1029,7 +1169,8 @@ async function* streamChatWithTools(
   body: CreateMessageRequest,
   signal: AbortSignal,
   executeTools: ClientToolExecutor,
-  diag?: DiagHandle
+  diag?: DiagHandle,
+  sessionId?: string
 ): AsyncGenerator<MessageStreamEvent> {
   const endpoint = config.endpoint
   const initial = openAIRequest('chat', body, false, config.supportsThinking) as Record<string, unknown>
@@ -1064,7 +1205,7 @@ async function* streamChatWithTools(
   const send = async (payload: Record<string, unknown>) => {
     const serialized = JSON.stringify(payload)
     if (android) {
-      const native = openAndroidChat(android, config, serialized, signal, diag)
+      const native = openAndroidChat(android, config, serialized, signal, diag, sessionId)
       return { response: await native.response, close: native.close }
     }
     const response = await request(endpoint, {
@@ -1073,6 +1214,7 @@ async function* streamChatWithTools(
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
         ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+        ...openCodeHeaders(endpoint, sessionId),
       },
       body: serialized,
       credentials: 'omit',
@@ -1083,6 +1225,7 @@ async function* streamChatWithTools(
   }
   // 全程共享一个块序列（同 responses 分支）
   const blocks = new StreamingTextBlocks()
+  let totalUsage: MessageUsage | undefined
   while (round <= MAX_TOOL_ROUNDS + 1) {
     const payload = { ...initial, messages, tools: [searchTool, readUrlTool], tool_choice: 'auto', parallel_tool_calls: true }
     const { response, close } = await send(payload)
@@ -1090,6 +1233,7 @@ async function* streamChatWithTools(
     let stop: StopReason | undefined
     let complete = false
     let frameCount = 0
+    let roundUsage: MessageUsage | undefined
     try {
       if (!response.ok) throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
       let firstFrame = ''
@@ -1106,6 +1250,7 @@ async function* streamChatWithTools(
         const frame = readOpenAIFrame('chat', packet.payload)
         if (frame.error) throw new ApiError('stream', frame.error.message, undefined, frame.error.code)
         if (packet.eventName === 'error') throw new ApiError('stream', packet.data)
+        if (frame.usage) roundUsage = mergeUsage(roundUsage, frame.usage)
         for (const delta of frame.toolDeltas ?? []) {
           const call = calls.get(delta.index) ?? { itemId: `chat-${delta.index}`, callId: '', name: '', arguments: '' }
           if (delta.id) { call.itemId = delta.id; call.callId = delta.id }
@@ -1138,10 +1283,11 @@ async function* streamChatWithTools(
     } finally { close() }
     // 只在「一帧都没收到」时才判定为中断。
     if (!complete && frameCount === 0) throw new ApiError('interrupted', '')
+    totalUsage = addUsage(totalUsage, roundUsage)
 const toolCalls = [...calls.values()]
     if (toolCalls.length === 0) {
       yield* blocks.finish()
-      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null } }
+      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null }, ...(totalUsage ? { usage: totalUsage } : {}) }
       yield { type: 'message_stop' }
       return
     }
@@ -1192,7 +1338,8 @@ async function* streamAnthropicWithTools(
   body: CreateMessageRequest,
   signal: AbortSignal,
   executeTools: ClientToolExecutor,
-  diag?: DiagHandle
+  diag?: DiagHandle,
+  sessionId?: string
 ): AsyncGenerator<MessageStreamEvent> {
   const ANTHROPIC_SEARCH_TOOL = {
     name: 'web_search',
@@ -1227,7 +1374,7 @@ async function* streamAnthropicWithTools(
   const send = async (payload: Record<string, unknown>) => {
     const serialized = JSON.stringify(payload)
     if (android) {
-      const native = openAndroidChat(android, config, serialized, signal, diag)
+      const native = openAndroidChat(android, config, serialized, signal, diag, sessionId)
       return { response: await native.response, close: native.close }
     }
     const response = await request(endpoint, {
@@ -1240,6 +1387,7 @@ async function* streamAnthropicWithTools(
         ...(new URL(endpoint).hostname === 'api.anthropic.com'
           ? { 'anthropic-dangerous-direct-browser-access': 'true' }
           : {}),
+        ...openCodeHeaders(endpoint, sessionId),
       },
       body: serialized,
       credentials: 'omit',
@@ -1250,6 +1398,7 @@ async function* streamAnthropicWithTools(
   }
   // 全程共享一个块序列（同 responses / chat 分支）
   const blocks = new StreamingTextBlocks()
+  let totalUsage: MessageUsage | undefined
   while (round <= MAX_TOOL_ROUNDS + 1) {
     const payload = {
       model: body.model,
@@ -1265,6 +1414,7 @@ async function* streamAnthropicWithTools(
     let stop: StopReason | undefined
     let complete = false
     let frameCount = 0
+    let roundUsage: MessageUsage | undefined
     try {
       if (!response.ok) throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
       let firstFrame = ''
@@ -1282,6 +1432,9 @@ async function* streamAnthropicWithTools(
         if (event.type === 'error') {
           const detail = record(event.error)
           throw new ApiError('stream', asString(detail.message) ?? packet.data)
+        }
+        if (event.type === 'message_start') {
+          roundUsage = mergeUsage(roundUsage, readAnthropicUsage(record(event.message).usage))
         }
         if (event.type === 'content_block_start') {
           const block = record(event.content_block)
@@ -1311,6 +1464,7 @@ async function* streamAnthropicWithTools(
           const delta = record(event.delta)
           const reason = asString(delta.stop_reason)
           stop = reason === 'tool_use' ? 'tool_use' : reason === 'max_tokens' ? 'max_tokens' : 'end_turn'
+          roundUsage = mergeUsage(roundUsage, readAnthropicUsage(event.usage))
         } else if (event.type === 'message_stop') {
           complete = true
           break
@@ -1330,12 +1484,13 @@ async function* streamAnthropicWithTools(
     } finally { close() }
     // 只在「一帧都没收到」时才判定为中断。
     if (!complete && frameCount === 0) throw new ApiError('interrupted', '')
+    totalUsage = addUsage(totalUsage, roundUsage)
     const toolCalls = [...calls.values()].filter(
       (call) => call.name === 'web_search' || call.name === 'read_url'
     )
     if (toolCalls.length === 0) {
       yield* blocks.finish()
-      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null } }
+      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null }, ...(totalUsage ? { usage: totalUsage } : {}) }
       yield { type: 'message_stop' }
       return
     }
@@ -1396,7 +1551,8 @@ async function* streamCompatibleMessage(
   config: ChatConfig,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  deepSeek: boolean
+  deepSeek: boolean,
+  sessionId?: string
 ): AsyncGenerator<MessageStreamEvent> {
   const { endpoint, format, apiKey } = config
   const serialize = (requestBody: CreateMessageRequest) =>
@@ -1407,7 +1563,9 @@ async function* streamCompatibleMessage(
     )
   signal.throwIfAborted()
   const native =
-    android && !deepSeek ? openAndroidChat(android, config, serialize(body), signal) : undefined
+    android && !deepSeek
+      ? openAndroidChat(android, config, serialize(body), signal, undefined, sessionId)
+      : undefined
   try {
     const send = (requestBody: CreateMessageRequest) =>
       request(endpoint, {
@@ -1426,6 +1584,7 @@ async function* streamCompatibleMessage(
             : apiKey
               ? { Authorization: `Bearer ${apiKey}` }
               : {}),
+          ...openCodeHeaders(endpoint, sessionId),
         },
         body: serialize(requestBody),
         credentials: 'omit',
@@ -1503,7 +1662,8 @@ async function* streamCompatibleMessage(
         }
       }
       stop = frame.stop ?? stop
-      usage = frame.usage ?? usage
+      // 同一轮内分帧上报的 usage 合并（如先给输入、再给输出），而不是后帧覆盖前帧。
+      usage = mergeUsage(usage, frame.usage)
       title = frame.title ?? title
       if (frame.done) {
         complete = true

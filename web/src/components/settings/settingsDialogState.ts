@@ -31,6 +31,7 @@ export const ensureApiKey = (deepSeekOnly = false, target?: ResolvedChatTarget) 
   if (apiKey) {
     return true
   }
-  openSettings('data')
+  // 没有 DeepSeek API Key：打开「服务商与模型」（DeepSeek 内置服务商卡片里填 Key）
+  openSettings('externalApi')
   return false
 }

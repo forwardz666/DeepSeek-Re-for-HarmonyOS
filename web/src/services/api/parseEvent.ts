@@ -1,6 +1,7 @@
 import type {
   ContentBlockDelta,
   MessageStreamEvent,
+  MessageUsage,
   OutputBlockStart,
   TextCitation,
 } from './types.js'
@@ -165,11 +166,39 @@ const readDelta = (value: unknown): ContentBlockDelta | null => {
   }
 }
 
-const isUsage = (value: unknown) =>
-  isRecord(value) &&
-  ['input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens'].every(
-    (key) => typeof value[key] === 'number' && Number.isFinite(value[key])
-  )
+/**
+ * 读取一条事件里的 usage。Anthropic 兼容实现并不都发送完整四字段：
+ * message_start 通常只有输入/缓存，message_delta 往往只带 output_tokens。
+ * 因此接受任意数值子集，缺失字段补 0；只有完全没有数值字段时才视为没有用量。
+ */
+const readUsage = (value: unknown): MessageUsage | undefined => {
+  if (!isRecord(value)) {
+    return undefined
+  }
+  let present = false
+  const num = (key: string): number => {
+    const field = value[key]
+    if (typeof field === 'number' && Number.isFinite(field)) {
+      present = true
+      return field
+    }
+    return 0
+  }
+  const usage: MessageUsage = {
+    input_tokens: num('input_tokens'),
+    cache_creation_input_tokens: num('cache_creation_input_tokens'),
+    cache_read_input_tokens: num('cache_read_input_tokens'),
+    output_tokens: num('output_tokens'),
+  }
+  const reasoning = num('reasoning_tokens')
+  if (!present) {
+    return undefined
+  }
+  if (reasoning > 0) {
+    usage.reasoning_tokens = reasoning
+  }
+  return usage
+}
 
 /** 未识别或无法安全消费的事件静默丢弃，不影响后续有效内容与正常结束。 */
 export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
@@ -185,7 +214,7 @@ export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
         ...value,
         message: {
           ...value.message,
-          usage: isUsage(value.message.usage) ? value.message.usage : undefined,
+          usage: readUsage(value.message.usage),
         },
       } as MessageStreamEvent
     case 'content_block_start': {
@@ -226,7 +255,7 @@ export const readMessageEvent = (value: unknown): MessageStreamEvent | null => {
           stop_reason: stopReason,
           title: isOptionalString(value.delta.title) ? value.delta.title : undefined,
         },
-        usage: isUsage(value.usage) ? value.usage : undefined,
+        usage: readUsage(value.usage),
       } as MessageStreamEvent
     }
     case 'message_stop':

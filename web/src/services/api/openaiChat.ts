@@ -78,6 +78,9 @@ export const openAIRequest = (
       // 协议，不经此函数，不受影响。
       max_tokens: body.max_tokens,
       max_completion_tokens: body.max_tokens,
+      // OpenAI 规范的流式接口默认不回报 usage，需显式开启才在末尾帧带上。
+      // 内置 DeepSeek 走 messages 协议，若经此分支（deepSeek=true）保持原样。
+      ...(deepSeek ? {} : { stream_options: { include_usage: true } }),
       ...(deepSeek || supportsThinking ? { thinking: body.thinking } : {}),
     }
   }
@@ -191,22 +194,64 @@ const chatThinkingText = (delta: Record<string, unknown>): string | undefined =>
   reasoningText(delta.reasoning_text) ??
   reasoningText(delta.reasoning_summary)
 
+const finiteNumber = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) ? value : undefined
+
+/**
+ * 读取 OpenAI 形态的 usage。不同兼容网关的命名与字段完整度差异很大：
+ * - 主流用 prompt_tokens / completion_tokens，也有反过来的（Responses 端点返回
+ *   prompt_tokens，Chat 端点返回 input_tokens），两套命名都接受，优先当前格式的标准字段；
+ * - 只给其中一侧（例如只报 output_tokens）时缺失侧按 0 计；
+ * - 两侧都没有数字、或都为 0 时视为没有用量，返回 undefined。
+ * 保留既有归一化：未命中缓存的输入 = 输入 - 缓存，缓存读取单独记。
+ */
 const openAIUsage = (value: unknown, format: OpenAIFormat): MessageUsage | undefined => {
   const usage = record(value)
-  const input = format === 'chat' ? usage.prompt_tokens : usage.input_tokens
-  const output = format === 'chat' ? usage.completion_tokens : usage.output_tokens
-  const details = format === 'chat' ? usage.prompt_tokens_details : usage.input_tokens_details
-  const cached = record(details).cached_tokens
-  if (typeof input !== 'number' || typeof output !== 'number') {
+  const numberField = (key: string) => finiteNumber(usage[key])
+  const input =
+    format === 'chat'
+      ? (numberField('prompt_tokens') ?? numberField('input_tokens'))
+      : (numberField('input_tokens') ?? numberField('prompt_tokens'))
+  const output =
+    format === 'chat'
+      ? (numberField('completion_tokens') ?? numberField('output_tokens'))
+      : (numberField('output_tokens') ?? numberField('completion_tokens'))
+  if (input === undefined && output === undefined) {
     return
   }
-  const cache = typeof cached === 'number' ? cached : 0
-  return {
-    input_tokens: Math.max(0, input - cache),
+  const totalInput = Math.max(0, input ?? 0)
+  const totalOutput = Math.max(0, output ?? 0)
+  if (totalInput === 0 && totalOutput === 0) {
+    return
+  }
+  const inputDetails = record(
+    usage[format === 'chat' ? 'prompt_tokens_details' : 'input_tokens_details']
+  )
+  const altInputDetails = record(
+    usage[format === 'chat' ? 'input_tokens_details' : 'prompt_tokens_details']
+  )
+  const cache = Math.max(
+    0,
+    finiteNumber(inputDetails.cached_tokens) ?? finiteNumber(altInputDetails.cached_tokens) ?? 0
+  )
+  const outputDetails = record(
+    usage[format === 'chat' ? 'completion_tokens_details' : 'output_tokens_details']
+  )
+  const altOutputDetails = record(
+    usage[format === 'chat' ? 'output_tokens_details' : 'completion_tokens_details']
+  )
+  const reasoning =
+    finiteNumber(outputDetails.reasoning_tokens) ?? finiteNumber(altOutputDetails.reasoning_tokens)
+  const normalized: MessageUsage = {
+    input_tokens: Math.max(0, totalInput - cache),
     cache_creation_input_tokens: 0,
     cache_read_input_tokens: cache,
-    output_tokens: output,
+    output_tokens: totalOutput,
   }
+  if (reasoning !== undefined && reasoning > 0) {
+    normalized.reasoning_tokens = reasoning
+  }
+  return normalized
 }
 
 const stopReasons: Record<string, StopReason> = {
@@ -345,8 +390,10 @@ const reasoningItemText = (item: Record<string, unknown>): string | undefined =>
   )
 }
 
-const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
-  const response = record(payload.response)
+const readResponseFrame = (
+  payload: Record<string, unknown>,
+  response: Record<string, unknown>
+): OpenAIFrame => {
   switch (payload.type) {
     case 'response.output_text.delta':
     case 'response.refusal.delta':
@@ -358,7 +405,9 @@ const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
     case 'response.reasoning.delta':
     case 'response.reasoning_summary.delta':
       return { thinking: reasoningText(payload.delta) ?? reasoningText(payload.text) }
-    case 'response.completed': {
+    // 部分网关用 response.done 代替 response.completed 收尾。
+    case 'response.completed':
+    case 'response.done': {
       const output = Array.isArray(response.output) ? response.output : []
       const toolCalls = output.flatMap((value): ResponsesToolCall[] => {
         const item = record(value)
@@ -387,7 +436,6 @@ const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
       return {
         done: true,
         stop: toolCalls.length > 0 ? 'tool_use' : 'end_turn',
-        usage: openAIUsage(response.usage, 'responses'),
         title: asString(response.title),
         ...(fallbackText !== '' ? { text: fallbackText } : {}),
         ...(toolCalls.length > 0 ? { toolCalls } : {}),
@@ -450,7 +498,6 @@ const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
       return {
         done: true,
         stop: reason === 'content_filter' ? 'refusal' : 'max_tokens',
-        usage: openAIUsage(response.usage, 'responses'),
         title: asString(response.title),
       }
     }
@@ -464,6 +511,21 @@ const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
     default:
       return {}
   }
+}
+
+/**
+ * 用量不一定只在 response.completed / response.incomplete 帧里：部分兼容网关
+ * （如 LongCat）从不发送这两个事件，却会在其它帧的 response.usage 或顶层 usage
+ * 上带上用量。因此任意帧都尝试读取，帧本身已带 usage 时不覆盖。
+ */
+const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
+  const response = record(payload.response)
+  const frame = readResponseFrame(payload, response)
+  if (frame.usage) {
+    return frame
+  }
+  const usage = openAIUsage(response.usage, 'responses') ?? openAIUsage(payload.usage, 'responses')
+  return usage ? { ...frame, usage } : frame
 }
 
 export const readOpenAIFrame = (format: OpenAIFormat, payload: unknown): OpenAIFrame =>

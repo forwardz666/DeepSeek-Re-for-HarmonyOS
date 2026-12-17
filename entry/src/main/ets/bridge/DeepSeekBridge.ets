@@ -134,9 +134,10 @@ export class DeepSeekBridge extends BridgeHost {
     endpoint: string,
     format: string,
     body: string,
-    providerId?: string
+    providerId?: string,
+    sessionId?: string
   ): string | null {
-    return this.chatProxy.begin(endpoint, format, body, providerId)
+    return this.chatProxy.begin(endpoint, format, body, providerId, sessionId)
   }
 
   cancelChatRequest(id: string): void {

@@ -45,13 +45,14 @@ import {
   setPinnedSessions,
   useSettings,
 } from '../settings.js'
-import { recordChatUsage } from '../usageLedger.js'
+import { recordChatRequestUsage } from '../usage/usageRecorder.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
 import type { ImportArchiveResult } from './history/importArchive.js'
 import {
   contextBudget,
   estimatePrefixTokens,
   estimateQuestionTokens,
+  estimateTextTokens,
   prepareHistoryContext,
   saveContextCheckpoint,
   type HistoryContext,
@@ -76,6 +77,7 @@ import {
   applyEvent,
   canContinueReply,
   getContextRounds,
+  getReplyText,
   settleReply,
   toRequestMessages,
 } from './reply.js'
@@ -95,18 +97,6 @@ const MAX_OUTPUT_TOKENS = 393_216
 const CUSTOM_OUTPUT_TOKENS = 4_096
 const CUSTOM_CONTEXT_WINDOW = 128 * 1024
 
-/**
- * 把协议里的 usage（下划线命名：input_tokens / cache_read_input_tokens / output_tokens）
- * 映射成账本用的字段名。两者字段名不同，直接把对象传过去会全是 undefined。
- */
-const chatUsage = (usage: MessageUsage | undefined) =>
-  usage
-    ? {
-        input: usage.input_tokens,
-        cacheHit: usage.cache_read_input_tokens,
-        output: usage.output_tokens,
-      }
-    : undefined
 /** 所有生成请求统一携带的助手身份说明 */
 const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
 /** 官方对纯算术首条保留原文标题，不进入服务端摘要通道。 */
@@ -1525,6 +1515,35 @@ const waitForRetry = (attempt: number, signal: AbortSignal) =>
   })
 
 /**
+ * 服务商没有报告 usage 时的粗略估算，标记 estimated 供界面单独标注：
+ * 输入按请求消息 JSON 的字符数（estimateTextTokens），输出按回复正文与思考内容 ÷ 3。
+ * 两者都没有可估算内容时返回 undefined，按「未报告用量」记账。
+ */
+const estimateRequestUsage = (
+  messages: MessageParam[],
+  reply: AssistantMessage
+): MessageUsage | undefined => {
+  const inputTokens = messages.length > 0 ? estimateTextTokens(JSON.stringify(messages)) : 0
+  let outputChars = getReplyText(reply).length
+  for (const block of reply.blocks) {
+    if (block.type === 'thinking') {
+      outputChars += block.thinking.length
+    }
+  }
+  const outputTokens = Math.ceil(outputChars / 3)
+  if (inputTokens <= 0 && outputTokens <= 0) {
+    return undefined
+  }
+  return {
+    input_tokens: inputTokens,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: outputTokens,
+    estimated: true,
+  }
+}
+
+/**
  * 请求并消费流：先补齐附件的 serverId，再发请求；流式增量按动画帧刷新内存，完成、失败或停止后落盘。
  * 补传失败时回复记为 upload 错误，可重试。
  * 服务端拒绝附件时尝试重新补传后重发。失效的 file_id 退避重试，图片按报错中指明的位置修复。
@@ -1583,7 +1602,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
 
   const signal = controller.signal
 
-  const summarize = createContextSummarizer(apiKey, signal, apiConfig)
+  const summarize = createContextSummarizer(apiKey, signal, apiConfig, sessionId)
   const initialOutputTokens = custom ? CUSTOM_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS
   const window = custom ? CUSTOM_CONTEXT_WINDOW : undefined
   const budget = contextBudget(initialOutputTokens, window)
@@ -1756,6 +1775,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       let receivedContent = false
       let messages: MessageParam[] = []
       let attempt = request
+      let requestStartedAt = Date.now()
+      let firstTokenAt: number | undefined
       try {
         context ??= await prepareHistoryContext({
           history: request.history,
@@ -1847,16 +1868,25 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           tools: serverTools(initial.search ?? false),
           ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
         }
+        requestStartedAt = Date.now()
+        firstTokenAt = undefined
         const events = streamChatMessage(
           apiConfig,
           apiKey,
           body,
           signal,
-          custom ? executeClientTools : undefined
+          custom ? executeClientTools : undefined,
+          sessionId
         )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
           receivedContent ||= event.type === 'content_block_start'
+          if (
+            firstTokenAt === undefined &&
+            (event.type === 'content_block_start' || event.type === 'content_block_delta')
+          ) {
+            firstTokenAt = Date.now()
+          }
           if (
             event.type === 'message_delta' &&
             (event.delta.stop_reason === 'end_turn' || event.delta.stop_reason === 'max_tokens') &&
@@ -1877,12 +1907,16 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           }
         }
         reply = settleReply(reply, 'done', Date.now())
-        // 记一次本机用量。只统计官方端点：自定义网关的价格与计费口径都不同，
-        // 计进账本会让金额失去意义。字段名必须显式映射——API 用下划线命名，
-        // 直接传对象会取到 undefined，金额变成 NaN。
-        if (!custom) {
-          recordChatUsage(reply.model ?? DEFAULT_CHAT_MODEL, chatUsage(reply.usage))
-        }
+        // 记一次本机用量（全部服务商）：服务商报告了 usage 就用真实值，
+        // 否则（多为第三方网关）按字符数估算并标记 estimated。
+        void recordChatRequestUsage({
+          target,
+          sessionId,
+          usage: reply.usage ?? estimateRequestUsage(messages, reply),
+          status: 'completed',
+          startedAt: requestStartedAt,
+          firstTokenAt,
+        })
         if (
           (custom || apiConfig.format !== 'messages') &&
           titleRequests.has(controller) &&
@@ -1901,6 +1935,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       } catch (error) {
         if (controller.signal.aborted) {
           reply = settleReply(reply, 'stopped', Date.now())
+          void recordChatRequestUsage({
+            target,
+            sessionId,
+            usage: reply.usage ?? estimateRequestUsage(messages, reply),
+            status: 'stopped',
+            startedAt: requestStartedAt,
+            firstTokenAt,
+          })
           break
         }
         if (preparing) {
@@ -1935,6 +1977,15 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
               message: error.message,
               localMessage: { key: 'replyInputTooLong' },
             })
+            void recordChatRequestUsage({
+              target,
+              sessionId,
+              usage: reply.usage ?? estimateRequestUsage(messages, reply),
+              status: 'failed',
+              startedAt: requestStartedAt,
+              firstTokenAt,
+              error: { kind: error.kind, message: error.message },
+            })
             break
           }
           if (!custom) {
@@ -1959,17 +2010,38 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         }
         if (controller.signal.aborted) {
           reply = settleReply(reply, 'stopped', Date.now())
+          void recordChatRequestUsage({
+            target,
+            sessionId,
+            usage: reply.usage ?? estimateRequestUsage(messages, reply),
+            status: 'stopped',
+            startedAt: requestStartedAt,
+            firstTokenAt,
+          })
           break
         }
         if (receivedContent && isContextOverflow(error)) {
           reply = settleReply(reply, 'stopped', Date.now())
+          void recordChatRequestUsage({
+            target,
+            sessionId,
+            usage: reply.usage ?? estimateRequestUsage(messages, reply),
+            status: 'stopped',
+            startedAt: requestStartedAt,
+            firstTokenAt,
+          })
         } else if (error instanceof ApiError && error.kind === 'interrupted' && reply.stopReason) {
           // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop。
           // 服务端已经算完这次请求，用量要记账，否则账单与统计对不上。
           reply = settleReply(reply, 'done', Date.now())
-          if (!custom) {
-            recordChatUsage(reply.model ?? DEFAULT_CHAT_MODEL, chatUsage(reply.usage))
-          }
+          void recordChatRequestUsage({
+            target,
+            sessionId,
+            usage: reply.usage ?? estimateRequestUsage(messages, reply),
+            status: 'completed',
+            startedAt: requestStartedAt,
+            firstTokenAt,
+          })
         } else if (error instanceof ApiError) {
           reply = settleReply(reply, 'error', Date.now(), {
             kind: error.kind,
@@ -1977,10 +2049,31 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             status: error.status,
             localMessage: error.localMessage,
           })
+          void recordChatRequestUsage({
+            target,
+            sessionId,
+            usage: reply.usage ?? estimateRequestUsage(messages, reply),
+            status: 'failed',
+            startedAt: requestStartedAt,
+            firstTokenAt,
+            error: { kind: error.kind, message: error.message },
+          })
         } else {
           reply = settleReply(reply, 'error', Date.now(), {
             kind: 'protocol',
             message: error instanceof Error ? error.message : String(error),
+          })
+          void recordChatRequestUsage({
+            target,
+            sessionId,
+            usage: reply.usage ?? estimateRequestUsage(messages, reply),
+            status: 'failed',
+            startedAt: requestStartedAt,
+            firstTokenAt,
+            error: {
+              kind: 'protocol',
+              message: error instanceof Error ? error.message : String(error),
+            },
           })
         }
         break
