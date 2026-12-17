@@ -86,6 +86,8 @@ class PendingChat {
  * 状态码，并让 API Key 只存在于原生 preferences 中。
  */
 export class ChatProxyService {
+  /** 单次 fetchWebPage 交给 Web 的最大字符数：Web 侧正文上限 1.2 万字，留余量 */
+  private static readonly MAX_PAGE_CHARS: number = 400 * 1024
   private readonly host: BridgeHost
   private readonly storage: StorageService
   private readonly requests: Map<string, PendingChat> = new Map<string, PendingChat>()
@@ -121,12 +123,13 @@ export class ChatProxyService {
             selected = provider
           }
         }
-        if (selected === undefined && config.providers.length > 0) {
-          selected = config.providers[0]
+        if (selected === undefined) {
+          // providerId 明确给出却找不到对应服务商时，绝不能回退到 providers[0]：
+          // 那会把 A 服务商的 API Key 发到 B 的 endpoint。返回空串让请求按未鉴权
+          // 处理（401），比跨服务商串用密钥安全得多。
+          return ''
         }
-        return selected !== undefined && typeof selected.apiKey === 'string'
-          ? selected.apiKey
-          : ''
+        return typeof selected.apiKey === 'string' ? selected.apiKey : ''
       }
       // v1.0.51 及更早的单模型配置。
       return typeof config.apiKey === 'string' ? config.apiKey : ''
@@ -177,6 +180,24 @@ export class ChatProxyService {
       console.error(`encode chat chunk failed: ${JSON.stringify(err)}`)
       this.fail(entry, JSON.stringify(err))
     }
+  }
+
+  /**
+   * 从 HttpResponse.header 中取真实的 content-type。
+   * 之前 fetchWebPage 硬编码 'text/html'，纯文本/JSON 页面会被 Web 侧当成
+   * HTML 交给 DOMParser 抽取，正文结果错误。
+   */
+  private static headerContentType(header: Object): string {
+    try {
+      const text = JSON.stringify(header)
+      const match = /"content-type"\s*:\s*"([^"]+)"/i.exec(text)
+      if (match !== null && match.length > 1) {
+        return match[1]
+      }
+    } catch (err) {
+      console.warn(`parse page content-type failed: ${JSON.stringify(err)}`)
+    }
+    return ''
   }
 
   private parseHeaders(headers: Object): HeaderInfo {
@@ -417,13 +438,19 @@ export class ChatProxyService {
     request.request(url, options)
       .then((response: http.HttpResponse) => {
         const status = Number(response.responseCode)
-        const body = typeof response.result === 'string' ? response.result : ''
+        const rawBody = typeof response.result === 'string' ? response.result : ''
+        // 网页正文在 Web 侧最多抽取 1.2 万字；这里截断再注入，避免把 2MB 的
+        // 字符串 JSON 后拼进 runJavaScript 造成卡顿甚至 OOM。
+        const body = rawBody.length > ChatProxyService.MAX_PAGE_CHARS
+          ? rawBody.substring(0, ChatProxyService.MAX_PAGE_CHARS)
+          : rawBody
+        const contentType = ChatProxyService.headerContentType(response.header)
         const event: PageEvent = {
           id: id,
           ok: status >= 200 && status < 300,
           url: url,
           status: status,
-          contentType: 'text/html',
+          contentType: contentType === '' ? 'text/html' : contentType,
           body: body,
           error: status >= 200 && status < 300 ? '' : body.substring(0, 500)
         }

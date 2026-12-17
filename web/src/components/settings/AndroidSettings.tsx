@@ -619,6 +619,10 @@ const Settings = ({ start, chatFrame }: { start: Page; chatFrame: RefObject<HTML
 
   useEffect(() => {
     const onBack = (event: Event) => {
+      // 导出/删除等忙碌时不要吞掉返回键：让系统正常退出，比「按了没反应」清晰
+      if (busy) {
+        return
+      }
       event.preventDefault()
       back()
     }
@@ -703,14 +707,6 @@ const Settings = ({ start, chatFrame }: { start: Page; chatFrame: RefObject<HTML
       <div className={styles.scroll}>
         {screen === 'root' ? (
           <>
-            <Group>
-              <Row
-                label={labels.diag}
-                value={diagCountLabel}
-                icon={<IconSearchOutline16 />}
-                onClick={() => openPage('diag')}
-              />
-            </Group>
             <Group label={tr('账户', 'Account')}>
               <Row
                 label={labels.account}
@@ -721,6 +717,12 @@ const Settings = ({ start, chatFrame }: { start: Page; chatFrame: RefObject<HTML
                 label={labels.data}
                 icon={<IconDataOutline16 />}
                 onClick={() => openPage('data')}
+              />
+              <Row
+                label={labels.diag}
+                value={diagCountLabel}
+                icon={<IconSearchOutline16 />}
+                onClick={() => openPage('diag')}
               />
             </Group>
             <Group label={tr('应用', 'App')}>

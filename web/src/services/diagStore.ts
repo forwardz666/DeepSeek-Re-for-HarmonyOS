@@ -90,6 +90,20 @@ const emit = (): void => {
   }
 }
 
+/** 合并高频更新：每个 SSE 分块都 emit 会触发成百上千次渲染 */
+let emitTimer = 0
+const scheduleEmit = (): void => {
+  if (emitTimer !== 0) {
+    return
+  }
+  emitTimer = window.setTimeout(() => {
+    emitTimer = 0
+    // useSyncExternalStore 比较快照引用：必须换新对象，否则订阅方不会刷新
+    state = { ...state, entries: [...state.entries] }
+    emit()
+  }, 150)
+}
+
 export const diagStore = {
   subscribe(listener: () => void): () => void {
     listeners.add(listener)
@@ -108,8 +122,29 @@ export const diagStore = {
   },
 }
 
-const truncate = (value: string): string =>
-  value.length > MAX_FRAME_CHARS ? `${value.slice(0, MAX_FRAME_CHARS)}…(截断)` : value
+/**
+ * 诊断数据脱敏：endpoint 可能带 query 鉴权参数，SSE 帧也可能含 token / 密钥。
+ * 面板要能展示排障信息，但不能把凭据直接暴露给截图。
+ */
+const SECRET_PATTERN =
+  /("?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|secret|password|token)"?\s*[:=]\s*"?)([^"\s,}&]+)/gi
+
+const redactSensitive = (value: string): string => value.replace(SECRET_PATTERN, '$1***')
+
+/** 只保留 origin + pathname，丢掉 query / fragment 中的鉴权参数。 */
+const sanitizeEndpoint = (value: string): string => {
+  try {
+    const url = new URL(value)
+    return `${url.origin}${url.pathname}`
+  } catch {
+    return value.replace(/[?#].*$/, '')
+  }
+}
+
+const truncate = (value: string): string => {
+  const safe = redactSensitive(value)
+  return safe.length > MAX_FRAME_CHARS ? `${safe.slice(0, MAX_FRAME_CHARS)}…(截断)` : safe
+}
 
 /**
  * 开始一次请求的记录。返回一个句柄，供逐轮追加与结束。
@@ -124,7 +159,7 @@ export const diagBegin = (info: {
 }): DiagHandle => {
   const entry: DiagEntry = {
     at: Date.now(),
-    endpoint: info.endpoint,
+    endpoint: sanitizeEndpoint(info.endpoint),
     format: info.format,
     toolProtocol: info.toolProtocol,
     model: info.model,
@@ -149,7 +184,7 @@ export const diagBegin = (info: {
         first: truncate(frame.first),
         last: truncate(frame.last),
       })
-      emit()
+      scheduleEmit()
     },
     finish(result: { text: number; thinking: number; error?: string }): void {
       if (!state.enabled) {
@@ -159,7 +194,7 @@ export const diagBegin = (info: {
       entry.resultThinking = result.thinking
       entry.error = result.error ?? ''
       // 触发一次更新，让面板显示最终结果
-      emit()
+      scheduleEmit()
     },
     dataChunk(bytes: number): void {
       if (!state.enabled) {
@@ -190,6 +225,7 @@ export const diagBegin = (info: {
         pace.gaps = [...pace.gaps.slice(0, 6), ...pace.gaps.slice(-6)]
       }
       entry.pace = pace
+      scheduleEmit()
     },
   }
 }
@@ -212,6 +248,10 @@ export const diagRenderCommit = (length: number, costMs: number): void => {
   renderStats.commits += 1
   renderStats.costMs += costMs
   renderStats.lastLength = length
+  if (state.enabled) {
+    // 通知面板刷新：useSyncExternalStore 只有在快照引用变化时才重渲染
+    scheduleEmit()
+  }
 }
 
 export const diagRenderSnapshot = (): DiagRender => ({ ...renderStats })

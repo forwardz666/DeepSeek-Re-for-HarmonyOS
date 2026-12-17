@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ApiError, verifyApiKey } from '../../services/api/client.js'
 import { classifyApiError } from '../../services/api/errors.js'
 import { setApiKey } from '../../services/settings.js'
@@ -12,6 +12,11 @@ export const useApiKeyForm = (onSaved?: () => void) => {
   const [value, setValue] = useState('')
   const [verifying, setVerifying] = useState(false)
   const [failure, setFailure] = useState<ApiKeyFormFailure | null>(null)
+  const controllerRef = useRef<AbortController | null>(null)
+  // 组件卸载（关闭设置页）时取消进行中的校验，避免请求继续消耗并写已卸载状态
+  useEffect(() => () => {
+    controllerRef.current?.abort()
+  }, [])
   const cause = failure?.cause
   const error =
     failure === null
@@ -36,17 +41,27 @@ export const useApiKeyForm = (onSaved?: () => void) => {
     }
     setVerifying(true)
     setFailure(null)
+    controllerRef.current?.abort()
+    const controller = new AbortController()
+    controllerRef.current = controller
     try {
-      await verifyApiKey(apiKey)
+      await verifyApiKey(apiKey, controller.signal)
+      if (controller.signal.aborted) {
+        return
+      }
       if (!setApiKey(apiKey)) {
         throw new Error(t('apiKeyStorageFailed'))
       }
       setValue('')
       onSaved?.()
     } catch (e) {
-      setFailure({ cause: e })
+      if (!controller.signal.aborted) {
+        setFailure({ cause: e })
+      }
     } finally {
-      setVerifying(false)
+      if (!controller.signal.aborted) {
+        setVerifying(false)
+      }
     }
   }
 

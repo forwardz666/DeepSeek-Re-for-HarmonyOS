@@ -46,6 +46,15 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 
 ## 更新记录
 
+### v1.0.73
+
+- **第三方模型正文不再重复**：部分接口同时返回流式正文和完整结果时，不再把回答显示两遍。
+- **关闭联网搜索也能正常回复**：LongCat 等 Responses 接口关掉搜索后不再被误判为「流中断」。
+- **设置里删除立即生效**：删除外部服务商或模型不用再记得点「保存全部」。
+- **开发者诊断移到「账户 → 数据管理」下面**：地址去掉参数、密钥字段已脱敏，刷新次数会实时更新。
+- **修复退出后的资源占用**：录音中退出页面会关闭麦克风；导出或保存中断后不再占用文件。
+- **其它稳定性修复**：不再跨服务商使用 API Key；超大或异常 ZIP 导入会提示「文件过大」；操作进行中按返回键不再无响应；验证 API Key 时关闭设置页会取消请求。
+
 ### v1.0.72
 
 - **外部模型流式输出对齐内置 DeepSeek**：思考与正文改为逐帧下发，与内置 DeepSeek 走同一套渲染路径。此前第三方模型的正文会等整轮回答结束后一次性出现，看起来像「一口气输出」。
@@ -420,7 +429,7 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 
 - **开发者模式 + hdc 安装（推荐）**：在设备的「设置 → 关于」中连点版本号开启开发者模式，随后：
   ```bash
-  hdc install dsreplica-1.0.71-unsigned.hap
+  hdc install dsreplica-1.0.73-unsigned.hap
   ```
 - **DevEco Studio 签名后安装**：使用 DevEco Studio 的「Build → Build App(s)/Hap(s)」或在工程中配置你自己的 `signingConfigs` 签名后安装。仓库内的 `build-profile.json5` 出于安全考虑未附带任何签名材料。
 

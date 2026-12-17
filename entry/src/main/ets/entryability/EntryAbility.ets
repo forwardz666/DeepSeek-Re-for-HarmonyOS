@@ -7,6 +7,9 @@ import { hilog } from '@kit.PerformanceAnalysisKit'
 const TAG = 'EntryAbility'
 
 export default class EntryAbility extends UIAbility {
+  /** 主窗口引用：onDestroy 时用它解绑 avoidAreaChange 监听 */
+  private mainWindow: window.Window | null = null
+
   /** avoid area 返回物理 px，Web 层 CSS px = vp，按 Android /density 语义换算 */
   private toVp(px: number): number {
     const d = display.getDefaultDisplaySync().densityPixels
@@ -21,6 +24,7 @@ export default class EntryAbility extends UIAbility {
     // 全屏沉浸式：Web 层通过桥读取 insets 自行避让（对齐 Android 版 adjustResize + fitsSystemWindows 语义）
     try {
       const mainWin = windowStage.getMainWindowSync()
+      this.mainWindow = mainWin
       mainWin.setWindowLayoutFullScreen(true)
       // 窗口自身底色跟随深浅色，且与 Web 深色主题背景（rgb(21,21,23)）一致：
       // 启动图消失到 Web 首帧绘制之间的间隙若沿用系统默认白底，深色下会闪白。
@@ -87,5 +91,14 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     hilog.info(0x0000, TAG, 'onDestroy')
+    // 窗口销毁前解绑避让区监听，避免重建时旧回调继续写 AppStorage
+    if (this.mainWindow !== null) {
+      try {
+        this.mainWindow.off('avoidAreaChange')
+      } catch (err) {
+        hilog.error(0x0000, TAG, `off avoidAreaChange failed: ${JSON.stringify(err)}`)
+      }
+      this.mainWindow = null
+    }
   }
 }

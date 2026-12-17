@@ -222,6 +222,11 @@ export class DeepSeekBridge extends BridgeHost {
     return this.historyExport.finishHistoryExport()
   }
 
+  /** 页面销毁时关闭仍在写的导出文件 */
+  releaseHistoryExport(): void {
+    this.historyExport.release()
+  }
+
   // ===== 图片保存（转发 ImageSaveService） =====
 
   beginImageSave(name: string, mime: string): boolean {
@@ -264,6 +269,11 @@ export class DeepSeekBridge extends BridgeHost {
 
   readRecordingChunk(offset: number, length: number): string {
     return this.recording.readRecordingChunk(offset, length)
+  }
+
+  /** 页面销毁时释放录音采集器（否则麦克风会一直占用） */
+  releaseRecording(): void {
+    this.recording.release()
   }
 
   // ===== 系统语音能力（转发 SpeechService） =====

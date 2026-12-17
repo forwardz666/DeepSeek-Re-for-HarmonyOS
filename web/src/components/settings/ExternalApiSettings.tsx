@@ -321,6 +321,7 @@ export const ExternalApiSettings = () => {
   }
 
   const removeProvider = (key: string) => {
+    const target = providers.find((provider) => provider.key === key)
     setProviders((previous) => previous.filter((provider) => provider.key !== key))
     setTests((previous) => {
       const next = { ...previous }
@@ -328,6 +329,16 @@ export const ExternalApiSettings = () => {
       return next
     })
     setExpandedProvider((current) => (current === key ? null : current))
+    // 立即把删除写回目录：此前只改组件 state，用户删完直接离开设置页时
+    // 被删的服务商会「复活」（下次打开又按旧目录重建）。
+    if (target && target.id) {
+      const catalog = useSettings.getState().chatCatalog
+      setChatCatalog({
+        ...catalog,
+        providers: catalog.providers.filter((provider) => provider.id !== target.id),
+        models: catalog.models.filter((model) => model.providerId !== target.id),
+      })
+    }
   }
 
   const addModel = (providerKey: string, apiModelId = '', displayName = '') => {
@@ -340,14 +351,25 @@ export const ExternalApiSettings = () => {
   }
 
   const removeModel = (providerKey: string, modelKey: string) => {
-    updateProvider(providerKey, (provider) =>
-      provider.models.length <= 1
-        ? provider
-        : { ...provider, models: provider.models.filter((model) => model.key !== modelKey) }
+    const provider = providers.find((item) => item.key === providerKey)
+    const target = provider?.models.find((model) => model.key === modelKey)
+    updateProvider(providerKey, (current) =>
+      current.models.length <= 1
+        ? current
+        : { ...current, models: current.models.filter((model) => model.key !== modelKey) }
     )
     setExpandedModels((current) =>
       current[providerKey] === modelKey ? { ...current, [providerKey]: null } : current
     )
+    if (provider && provider.id && target && target.id) {
+      const catalog = useSettings.getState().chatCatalog
+      setChatCatalog({
+        ...catalog,
+        models: catalog.models.filter(
+          (model) => !(model.providerId === provider.id && model.id === target.id)
+        ),
+      })
+    }
   }
 
   const addCandidate = (providerKey: string, apiModelId: string) => {
@@ -502,6 +524,8 @@ export const ExternalApiSettings = () => {
         },
       }))
     } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error)
+      const thinkingHint = isThinkingRelatedMessage(raw) ? ` ${t('thinkingUnsupportedHint')}` : ''
       setTests((previous) => ({
         ...previous,
         [provider.key]: {
@@ -512,8 +536,8 @@ export const ExternalApiSettings = () => {
             text: controller.signal.aborted
               ? tr('工具测试超时。', 'Tool test timed out.')
               : tr(
-                  `工具测试失败：${error instanceof Error ? error.message : String(error)}`,
-                  `Tool test failed: ${error instanceof Error ? error.message : String(error)}`
+                  `工具测试失败：${raw}${thinkingHint}`,
+                  `Tool test failed: ${raw}${thinkingHint}`
                 ),
           },
         },

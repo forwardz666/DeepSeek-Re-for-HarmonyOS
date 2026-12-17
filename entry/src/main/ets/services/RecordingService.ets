@@ -161,12 +161,27 @@ export class RecordingService {
     try {
       capturer.off('readData')
       capturer.off('audioInterrupt')
+      capturer.stop().then(() => capturer.release()).catch((err: BusinessError) => {
+        console.error(`capturer stop failed: ${JSON.stringify(err)}`)
+      })
     } catch (err) {
-      console.warn(`capturer off failed: ${JSON.stringify(err)}`)
+      console.warn(`capturer release failed: ${JSON.stringify(err)}`)
     }
-    capturer.stop().then(() => capturer.release()).catch((err: BusinessError) => {
-      console.error(`capturer stop failed: ${JSON.stringify(err)}`)
-    })
+  }
+
+  /**
+   * 页面销毁 / Ability 退出时释放录音资源。
+   *
+   * 必须有这个入口：此前 aboutToDisappear 只释放了语音引擎和聊天代理，
+   * 录音中退出页面时 AudioCapturer 仍在采集，麦克风指示不会消失，
+   * 回调还会继续向已销毁的 WebView 派发事件。
+   */
+  release(): void {
+    this.recordingStarting = false
+    this.recordingChunks = []
+    this.recordingBytes = 0
+    this.recordingLevelValue = 0
+    this.releaseCapturer()
   }
 
   /**

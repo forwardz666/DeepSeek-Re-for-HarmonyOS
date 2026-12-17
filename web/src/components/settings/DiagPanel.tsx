@@ -106,8 +106,8 @@ export const DiagPanel = () => {
       </div>
       <p className={clsx(styles.hint, !open && styles.hidden)}>
         {zh
-          ? '发起一次第三方 API 对话后，这里会显示服务端返回的原始数据。若正文缺失，把此页截图给出即可定位。'
-          : 'Start a third-party API chat and raw server data appears here. Screenshot this page if the answer is missing.'}
+          ? '发起一次第三方 API 对话后，这里会显示服务端返回的原始数据（地址已去掉查询参数，密钥类字段已脱敏）。反馈前请先确认不含个人隐私内容。'
+          : 'Start a third-party API chat and raw server data appears here (query params removed, secret fields redacted). Check for personal data before sharing.'}
       </p>
       <div className={clsx(styles.renderStat, !open && styles.hidden)}>
         {zh ? '渲染' : 'Render'}：刷新 {diagRenderSnapshot().commits} 次 ·{' '}

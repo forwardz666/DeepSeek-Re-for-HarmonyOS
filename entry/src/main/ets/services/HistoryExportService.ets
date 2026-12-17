@@ -31,6 +31,10 @@ export class HistoryExportService {
       return 'error'
     }
     try {
+      // 重复开始导出时先关掉上一次的 fd，避免文件描述符泄漏
+      if (this.exportFd >= 0) {
+        this.closeExport()
+      }
       const target = `${dir}/${HistoryExportService.EXPORT_SUBDIR}`
       if (!this.host.ensureDir(target)) {
         return 'error'
@@ -43,6 +47,11 @@ export class HistoryExportService {
       console.error(`openExportFile failed: ${JSON.stringify(err)}`)
       return 'error'
     }
+  }
+
+  /** 页面销毁时关闭仍在写的导出文件，避免 fd 泄漏和写一半的文件句柄残留 */
+  release(): void {
+    this.closeExport()
   }
 
   private closeExport(): boolean {

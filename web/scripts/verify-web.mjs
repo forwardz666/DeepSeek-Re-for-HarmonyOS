@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Web 层改动验证（本机为 HarmonyOS 设备时 rspack/TS7 不可用，故用 esbuild + 独立 tsc）。
+ * Web 层改动验证（本机为 HarmonyOS 设备时 rspack/TS7 不可用，故用 esbuild）。
  *
  * 用法：
  *   node scripts/verify-web.mjs
@@ -8,7 +8,8 @@
  * 检查项：
  *   1. 改动文件逐个 esbuild 转换（语法 + 导入解析）
  *   2. 全量打包（等价于 rspack build 的可运行性验证）
- *   3. 行为断言（见 .verify/ 目录，需 tsc 或 esbuild 打包后执行）
+ *
+ * 需要 devDependency esbuild（package.json 已声明）。
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, statSync, unlinkSync } from 'node:fs'
@@ -17,15 +18,31 @@ import { fileURLToPath } from 'node:url'
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const esbuild = path.join(root, 'node_modules', '.bin', 'esbuild')
+if (!existsSync(esbuild)) {
+  console.error('未找到 esbuild：请先在 web/ 目录执行 pnpm install')
+  process.exit(1)
+}
 
 const run = (args) => execFileSync(esbuild, args, { cwd: root, encoding: 'utf8' })
 
 const repoRoot = path.dirname(root)
-const changed = execFileSync('git', ['-C', repoRoot, 'diff', '--name-only'], {
-  encoding: 'utf8',
-})
-  .split('\n')
-  .map((line) => line.trim())
+const git = (args) => {
+  try {
+    return execFileSync('git', ['-C', repoRoot, ...args], { encoding: 'utf8' })
+  } catch {
+    return ''
+  }
+}
+// 同时覆盖已提交差异、暂存区与未跟踪文件；非 git 环境下降级为只做全量打包
+const candidates = new Set(
+  [
+    ...git(['diff', '--name-only', 'HEAD']).split('\n'),
+    ...git(['ls-files', '--others', '--exclude-standard']).split('\n'),
+  ]
+    .map((line) => line.trim())
+    .filter(Boolean)
+)
+const changed = [...candidates]
   .filter((line) => line.startsWith('web/src/') && /\.(ts|tsx)$/.test(line))
   .map((line) => line.slice('web/'.length))
 

@@ -1,6 +1,6 @@
 {
   "name": "deepseek-app-replica",
-  "version": "1.0.72",
+  "version": "1.0.73",
   "description": "复刻 DeepSeek 官方手机端交互与视觉体验的 Android 客户端。",
   "license": "GPL-3.0-or-later",
   "private": true,
@@ -44,6 +44,7 @@
     "@rspack/dev-server": "2.0.1",
     "@swc/helpers": "0.5.23",
     "@types/node": "~20.9.2",
+    "esbuild": "0.28.2",
     "oxfmt": "0.48.0",
     "oxlint": "1.63.0",
     "typescript": "7.0.2"

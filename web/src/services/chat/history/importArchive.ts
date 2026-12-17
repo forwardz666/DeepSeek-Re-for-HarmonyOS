@@ -14,6 +14,11 @@ import {
   type ArchiveEntry,
 } from './zipReader.js'
 
+/** 导入 ZIP 的安全上限：避免构造的超大条目 / 解压炸弹把页面内存打爆。 */
+const MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024
+const MAX_ARCHIVE_ENTRY_BYTES = 64 * 1024 * 1024
+const MAX_ARCHIVE_TOTAL_BYTES = 512 * 1024 * 1024
+
 /** 从原件字节补充图片 MIME；无法识别时为空字符串，图片身份仍由归档的 is_image 决定。 */
 const imageType = (bytes: Uint8Array): string => {
   const startsWith = (...prefix: number[]) => prefix.every((byte, index) => bytes[index] === byte)
@@ -80,6 +85,11 @@ export const importArchive = async (
   if (!recognized) {
     fail('backupUnrecognized')
   }
+  if (file.size > MAX_ARCHIVE_FILE_BYTES) {
+    fail('backupTooLarge')
+  }
+  /** 已声明条目大小之和：防止大量中等条目或超高压缩比条目耗尽内存 */
+  let declaredBytes = 0
   const imported = new Set<string>()
   const pinnedIds = new Set<string>()
   const images = new Map<string, string>()
@@ -178,6 +188,13 @@ export const importArchive = async (
 
   try {
     for await (const entry of readArchive(file, reportRead)) {
+      if (entry.size > MAX_ARCHIVE_ENTRY_BYTES) {
+        fail('backupTooLarge')
+      }
+      declaredBytes += entry.size
+      if (declaredBytes > MAX_ARCHIVE_TOTAL_BYTES) {
+        fail('backupTooLarge')
+      }
       const { path } = entry
       const sessionId = parseSessionPath(path)
       if (!manifest) {
@@ -242,8 +259,10 @@ export const importArchive = async (
       }
     }
   } catch (error) {
-    await pendingSessions
-    throw error instanceof ArchiveError ? new BackupError('backupIncomplete') : error
+    const pending = await pendingSessions
+    // 批量写入的错误此前被直接丢弃；优先上报它，否则才用读取阶段的错误。
+    const failure = pending?.error ?? error
+    throw failure instanceof ArchiveError ? new BackupError('backupIncomplete') : failure
   }
   if (!manifest) {
     fail('backupUnrecognized')

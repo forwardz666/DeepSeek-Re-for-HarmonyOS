@@ -419,13 +419,13 @@ const readResponseEvent = (payload: Record<string, unknown>): OpenAIFrame => {
       // 部分第三方网关不流式下发 response.output_text.delta，而是在
       // output_item.done 里一次性给出完整 message（content[].text）。
       // 不取这里的话界面会「思考有、正文完全没有」。
+      // 注意不要在这里回传 stop：只有 response.completed 才代表整轮结束，
+      // 中途一个 message 项结束就改 stop_reason 会让后续内容被误判为已收尾。
       const text = outputItemText(item)
       if (text === undefined) {
         return {}
       }
-      return payload.type === 'response.output_item.done'
-        ? { text, stop: 'end_turn' }
-        : {}
+      return payload.type === 'response.output_item.done' ? { text } : {}
     }
     case 'response.function_call_arguments.delta':
       return {

@@ -48,8 +48,8 @@ export const Markdown = memo(function Markdown({
   const [parsed, setParsed] = useState<{ request: typeof request; result: ParsedMarkdown }>()
   const busy = useRef(false)
   const workerKey = useRef<string>()
-  /** 本轮视图首次渲染的时间点，用于统计 Markdown 收尾耗时 */
-  const startAtRef = useRef<number>(Date.now())
+  /** 上一次渲染提交的时间，用于统计单次渲染间隔（不是组件挂载时长） */
+  const lastRenderAtRef = useRef<number>(Date.now())
   // 只有非流式（含流式结束后的收尾）才解析；worker 失败后退回主线程同步解析。
   const useWorker = Boolean(
     android && !workerFailed && request.content && (loading || workerKey.current === cacheKey)
@@ -100,7 +100,9 @@ export const Markdown = memo(function Markdown({
   if (!request.content) {
     return null
   }
-  diagRenderCommit(request.content.length, Date.now() - startAtRef.current)
+  const renderNow = Date.now()
+  diagRenderCommit(request.content.length, renderNow - lastRenderAtRef.current)
+  lastRenderAtRef.current = renderNow
   return ast ? (
     <MarkdownAstRenderer
       key={cacheKey}

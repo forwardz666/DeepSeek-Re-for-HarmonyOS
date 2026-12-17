@@ -250,6 +250,18 @@ struct Index {
     } catch (err) {
       console.warn(`releaseSpeech failed: ${JSON.stringify(err)}`)
     }
+    // 录音采集器同样要释放：录音中退出页面若不停采集，麦克风指示不会消失
+    try {
+      this.bridge.releaseRecording()
+    } catch (err) {
+      console.warn(`releaseRecording failed: ${JSON.stringify(err)}`)
+    }
+    // 导出/保存到一半退出页面时关闭文件句柄，避免 fd 泄漏
+    try {
+      this.bridge.releaseHistoryExport()
+    } catch (err) {
+      console.warn(`releaseHistoryExport failed: ${JSON.stringify(err)}`)
+    }
     try {
       this.bridge.releaseChatProxy()
     } catch (err) {

@@ -112,6 +112,10 @@ export class ImageSaveService {
       return false
     }
     try {
+      // 上一次保存没有正常收尾时先关掉旧 fd，避免重复 begin 泄漏文件描述符
+      if (this.imageFd >= 0) {
+        this.finishImageSaveGuarded(false)
+      }
       const dir = `${this.host.context.cacheDir}/${ImageSaveService.IMAGE_SAVES_DIR}`
       if (!this.host.ensureDir(dir)) {
         return false

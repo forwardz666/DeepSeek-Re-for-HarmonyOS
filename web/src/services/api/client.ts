@@ -886,11 +886,13 @@ async function* streamResponsesWithTools(
           thinkingChars += frame.thinking.length
           blocks.push('thinking', frame.thinking)
         }
-        if (frame.text) {
+        // response.completed 的 fallback 会从 response.output 再取一遍正文；
+        // 若本轮已经通过 delta / output_item.done 收到过正文，这里就不能重复追加，
+        // 否则同一条回答会显示两遍（部分网关同时发这两种事件）。
+        if (frame.text && !(frame.done && textChars > 0)) {
           textChars += frame.text.length
           blocks.push('text', frame.text)
         }
-        // 关键：每个 SSE 帧后立即把新增量交给界面，不再等整轮结束。
         // 同一段内的多次增量已在 StreamingTextBlocks 内合并成一次 delta，
         // 因此既能逐段刷新，又不会每个 token 触发一次 React 更新。
         yield* blocks.drain()
@@ -1448,11 +1450,15 @@ async function* streamCompatibleMessage(
     let usage: MessageUsage | undefined
     let title: string | undefined
     let complete = false
+    let frameCount = 0
+    let textSeen = false
     for await (const packet of readStreamPayloads(response, signal)) {
       if (packet.done) {
-        complete = format === 'chat' && (index >= 0 || stop !== undefined)
+        // [DONE] 代表服务端已正常收尾（chat 与 responses 都适用）。
+        complete = true
         break
       }
+      frameCount += 1
       const frame = readOpenAIFrame(format, packet.payload)
       if (frame.error) {
         throw new ApiError('stream', frame.error.message, undefined, frame.error.code)
@@ -1460,13 +1466,19 @@ async function* streamCompatibleMessage(
       if (packet.eventName === 'error') {
         throw new ApiError('stream', packet.data)
       }
+      // response.completed 的 fallback 会从 response.output 再取一遍正文，
+      // 本轮如果已经通过 delta / output_item.done 收到过正文就不再重复追加。
+      const frameText = frame.done && textSeen ? undefined : frame.text
       const deltas = [
         ['thinking', frame.thinking],
-        ['text', frame.text],
+        ['text', frameText],
       ] as const
       for (const [type, delta] of deltas) {
         if (!delta) {
           continue
+        }
+        if (type === 'text') {
+          textSeen = true
         }
         if (block !== type) {
           if (block) {
@@ -1498,7 +1510,10 @@ async function* streamCompatibleMessage(
         break
       }
     }
-    if (!complete && !(format === 'chat' && stop)) {
+    // 与工具循环一致：只有「一帧都没收到」才算被中断。部分 Responses 网关
+    // 不发 response.completed、也不发 [DONE]，发完最后一个 delta 就关闭连接；
+    // 此前非工具路径会把它判成 interrupted，把已收到的正文整轮丢弃。
+    if (!complete && frameCount === 0) {
       throw new ApiError('interrupted', '')
     }
     if (block) {

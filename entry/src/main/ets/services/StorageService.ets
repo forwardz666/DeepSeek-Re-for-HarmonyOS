@@ -48,7 +48,9 @@ export class StorageService {
       } else {
         this.prefs.putSync(key, value)
       }
-      this.prefs.flush()
+      // 用 flushSync：flush() 返回 Promise，之前未 await 导致落盘失败也返回 true，
+      // 界面以为保存成功、重启后却丢失。同步 flush 抛错会落到 catch 返回 false。
+      this.prefs.flushSync()
       return true
     } catch (err) {
       console.error(`write ${key} failed: ${JSON.stringify(err)}`)

@@ -150,18 +150,16 @@ const transact = async <Mode extends 'readonly' | 'readwrite', Result>(
     }
     tx = (await getDB()).transaction(scope, mode)
   }
-  const [result] = await Promise.all([
-    (async () => {
-      try {
-        return await run(tx)
-      } catch (error) {
-        abortTransaction(tx)
-        throw error
-      }
-    })(),
-    tx.done,
-  ])
-  return result
+  try {
+    const result = await run(tx)
+    await tx.done
+    return result
+  } catch (error) {
+    abortTransaction(tx)
+    // 先吞掉 abort 引发的 tx.done rejection，避免它盖住 run 的真实错误。
+    await tx.done.catch(() => {})
+    throw error
+  }
 }
 
 type HistoryOperation<Mode extends 'readonly' | 'readwrite', Result> = (
