@@ -130,6 +130,7 @@ export const applyEvent = (
         ...next,
         stopReason: event.delta.stop_reason,
         stopDetails: event.delta.stop_details,
+        ...(event.delta.incomplete ? { incomplete: true } : {}),
         usage: event.usage ?? next.usage,
       }
     case 'external_search_status':
@@ -201,6 +202,33 @@ export const canContinueReply = (reply: AssistantMessage): boolean => {
 }
 
 /**
+ * 第三方接口的续写条件：已产出可见正文且已结束请求（正常结束、输出上限、断流或网络错误）。
+ * 工具块与历史前缀不限制，续写时走普通消息再补一条「接着写」指令。
+ */
+export const canContinueExternalReply = (reply: AssistantMessage): boolean => {
+  if (
+    reply.stopReason === 'refusal' ||
+    reply.stopReason === 'tool_use' ||
+    (reply.status !== 'done' && reply.status !== 'stopped' && reply.status !== 'error')
+  ) {
+    return false
+  }
+  // 正常答完不显示「继续生成」：只有出错、被停止、连接中断或达到输出上限时才提供。
+  const interrupted =
+    reply.status === 'error' ||
+    reply.status === 'stopped' ||
+    reply.incomplete === true ||
+    reply.stopReason === 'max_tokens'
+  if (!interrupted) {
+    return false
+  }
+  if (reply.blocks.some((block) => block.type === 'text' && block.isTemplate)) {
+    return false
+  }
+  return getReplyText(reply).trim() !== ''
+}
+
+/**
  * 已结束或停止且有回答文本的回复才放进上下文；被安全拒绝的轮次不回传。
  * 服务端模板提示不进入上下文。
  */
@@ -235,7 +263,8 @@ const toUserParam = (
 const toAssistantParam = (
   { blocks }: AssistantMessage,
   prefix = false,
-  thinking = false
+  thinking = false,
+  includeReadLinks = true
 ): Extract<MessageParam, { role: 'assistant' }> => {
   const content: AssistantBlockParam[] = []
   // 成功阅读的网页靠签名恢复正文；缺少有效签名时，调用与结果都不回传。
@@ -275,6 +304,7 @@ const toAssistantParam = (
       const { type, thinking, signature } = block
       content.push({ type, thinking, signature: signature ?? '' })
     } else if (
+      includeReadLinks &&
       block.type === 'server_tool_use' &&
       block.kind === 'read_link' &&
       !unsignedReadLinks.has(block.id)
@@ -282,6 +312,7 @@ const toAssistantParam = (
       const { type, id, name, input, kind } = block
       content.push({ type, id, name, input, kind })
     } else if (
+      includeReadLinks &&
       block.type === 'web_fetch_tool_result' &&
       block.kind === 'read_link' &&
       !unsignedReadLinks.has(block.tool_use_id)
@@ -318,7 +349,8 @@ export const toRequestMessages = (
   prefix?: AssistantMessage,
   thinking = prefix?.thinking ?? false,
   latestReminder?: string,
-  inlineFiles?: ReadonlyMap<string, UserBlockParam[]>
+  inlineFiles?: ReadonlyMap<string, UserBlockParam[]>,
+  includeReadLinks = true
 ): MessageParam[] => {
   const messages: MessageParam[] = []
   let previousReminder: string | undefined
@@ -336,7 +368,10 @@ export const toRequestMessages = (
       continue
     }
     appendReminder(reply.latestReminder)
-    messages.push(toUserParam(user, blocks), toAssistantParam(reply))
+    messages.push(
+      toUserParam(user, blocks),
+      toAssistantParam(reply, false, false, includeReadLinks)
+    )
   }
   appendReminder(latestReminder)
   messages.push(

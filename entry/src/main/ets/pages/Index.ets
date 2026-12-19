@@ -1,5 +1,6 @@
 import { webview } from '@kit.ArkWeb'
 import { common } from '@kit.AbilityKit'
+import { window } from '@kit.ArkUI'
 import { fileIo as fs, picker } from '@kit.CoreFileKit'
 import { photoAccessHelper } from '@kit.MediaLibraryKit'
 import { camera, cameraPicker } from '@kit.CameraKit'
@@ -63,6 +64,9 @@ const MQ_FIX_SCRIPT: string = `(function () {
   }
   function fix() {
     try {
+      // 已经缩放过的页面不再重复处理：探针用的是固定像素值，缩放后探针仍然
+      // 会判定「不一致」，若不拦住，DOMContentLoaded + load 各跑一次就会 ×dpr 两遍。
+      if (document.documentElement.hasAttribute('data-mq-fixed')) return
       if (!probeBroken()) return
       var changed = 0
       for (var s = 0; s < document.styleSheets.length; s++) {
@@ -80,7 +84,10 @@ const MQ_FIX_SCRIPT: string = `(function () {
           }
         }
       }
-      if (changed > 0) console.info('[DS] media breakpoints scaled by dpr: ' + changed)
+      if (changed > 0) {
+        document.documentElement.setAttribute('data-mq-fixed', '1')
+        console.info('[DS] media breakpoints scaled by dpr: ' + changed)
+      }
     } catch (e) {}
   }
   if (document.readyState === 'loading') {
@@ -97,6 +104,7 @@ const BRIDGE_METHODS: string[] = [
   'statusInset', 'buttonNavigationInset', 'systemFontScale',
   'openAppPermissions', 'getMusicVolume', 'openSourcePage',
   'readApiKey', 'writeApiKey', 'readChatConfig', 'writeChatConfig',
+  'writeHistoryMirror', 'readHistoryMirror',
   'beginChatRequest', 'cancelChatRequest', 'testExternalApi', 'fetchWebPage', 'showChatTargetMenu',
   'readAccountProfile', 'writeAccountProfile',
   'setDarkBars', 'setHandlesBack', 'setBackPreviewEnabled',
@@ -188,6 +196,63 @@ struct Index {
   private bridge: DeepSeekBridge =
     new DeepSeekBridge(this.controller, getContext(this) as common.UIAbilityContext)
   private resourceDir: string = ''
+  /** 应用内深浅色（桥 setDarkBars 写入）→ 系统状态栏/导航栏图标颜色 */
+  @StorageProp('darkBars') @Watch('onDarkBarsChange') darkBars: boolean = false
+  /** 软键盘是否弹出（EntryAbility 写入）→ 网页 data-keyboard 属性 */
+  @StorageProp('keyboardVisible') @Watch('onKeyboardChange') keyboardVisible: boolean = false
+  /** 避让区变化 → 通知网页重新读取 insets */
+  @StorageProp('statusInset') @Watch('onInsetsChange') statusInset: number = 0
+  @StorageProp('buttonNavigationInset') @Watch('onInsetsChange') buttonNavigationInset: number = 0
+
+  onDarkBarsChange(): void {
+    this.applySystemBarColor(this.darkBars)
+  }
+
+  onKeyboardChange(): void {
+    this.runWeb(
+      `document.documentElement.toggleAttribute('data-keyboard', ${this.keyboardVisible ? 'true' : 'false'})`
+    )
+  }
+
+  onInsetsChange(): void {
+    this.runWeb(`window.dispatchEvent(new CustomEvent('android-insets-changed'))`)
+  }
+
+  /** 在网页里执行一段 JS；页面未就绪（或被销毁）时静默忽略 */
+  private runWeb(script: string): void {
+    try {
+      if (this.webSrc === '') {
+        return
+      }
+      this.controller.runJavaScript(script)
+    } catch (err) {
+      console.warn(`runWeb failed: ${JSON.stringify(err)}`)
+    }
+  }
+
+  /** 状态栏/导航栏图标跟随应用主题（深色界面用白色图标） */
+  private applySystemBarColor(dark: boolean): void {
+    try {
+      window.getLastWindow(getContext(this)).then((win: window.Window) => {
+        try {
+          win
+            .setWindowSystemBarProperties({
+              statusBarContentColor: dark ? '#FFFFFF' : '#000000',
+              navigationBarContentColor: dark ? '#FFFFFF' : '#000000'
+            })
+            .catch((err: BusinessError) => {
+              console.warn(`setWindowSystemBarProperties failed: ${JSON.stringify(err)}`)
+            })
+        } catch (err) {
+          console.warn(`setWindowSystemBarProperties throw: ${JSON.stringify(err)}`)
+        }
+      }).catch((err: BusinessError) => {
+        console.warn(`getLastWindow failed: ${JSON.stringify(err)}`)
+      })
+    } catch (err) {
+      console.warn(`applySystemBarColor failed: ${JSON.stringify(err)}`)
+    }
+  }
 
   aboutToAppear(): void {
     // toast 从 API 18 起推荐走 UIContext.getPromptAction()，全局 promptAction
@@ -241,6 +306,8 @@ struct Index {
     } else {
       this.diagErr = true
     }
+    // 页面一出现就按当前主题设一次系统栏图标颜色（之后由 @Watch 跟随变化）
+    this.applySystemBarColor(this.darkBars)
   }
 
   aboutToDisappear(): void {

@@ -191,7 +191,7 @@ export type CreateMessageRequest = {
   /** 是否开启联网搜索；外部 Provider 用于启用客户端 web_search 工具。 */
   search?: boolean
   tools?: (DeepseekWebSearchTool | DeepseekReadUrlTool)[]
-  safety_check?: { level: 'high' }
+  safety_check?: { level: 'low' }
   title?: { enabled: boolean }
 }
 
@@ -244,6 +244,8 @@ export type MessageStreamEvent =
         stop_sequence: null
         stop_details?: StopDetails
         title?: string
+        /** 流在未收到结束标记时断开（第三方网关/网络），已收到的内容仍保留 */
+        incomplete?: boolean
       }
       usage?: MessageUsage
     }

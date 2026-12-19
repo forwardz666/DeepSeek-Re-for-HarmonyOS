@@ -198,6 +198,8 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
   const mergedSearch = new Map<ServerToolKind, SearchStep>()
   let mergedThinking: ThinkingStep | null = null
   let pendingText: { index: number; text: string; citations?: TextCitation[] }[] = []
+  /** 流式期间已被 flushPreamble 收集的说明文字（按出现顺序）；回答结束后才回到 steps */
+  const streamedText: { markdown: string; text: string }[] = []
 
   // 来源编号按搜索结果、打开的网页在回复中出现的顺序，与正文引用无关
   for (const block of reply.blocks) {
@@ -227,8 +229,15 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
     if (pendingText.length === 0) {
       return
     }
-    const { markdown } = joinTextBlocks(pendingText, registry)
-    if (markdown.trim()) {
+    // 先拼接（同时按出现顺序登记引用来源），流式与非流式得到相同的来源编号。
+    const { markdown, text } = joinTextBlocks(pendingText, registry)
+    if (streaming) {
+      // 流式期间这段文字已经作为「进行中的正文」显示在回答区，此时落进 steps 会让
+      // 同一段文字从回答区跳到步骤区；先并入 streamedText，回答结束后再按既有规则进 steps。
+      if (markdown.trim()) {
+        streamedText.push({ markdown, text })
+      }
+    } else if (markdown.trim()) {
       steps.push({ type: 'text', key: `text-${pendingText[0].index}`, markdown })
     }
     pendingText = []
@@ -363,15 +372,25 @@ export const buildReplyView = (reply: AssistantMessage, streaming: boolean): Rep
   // 「正文一口气输出」的根因，与渲染层无关（实测渲染刷新 277 次/12.5s）。
   // 这里在流式期间用累积内容即时生成正文，回答结束后仍走 flushPreamble
   // 的老路径，保证既有排版与引用行为不变。
-  if (streaming && pendingText.length > 0) {
-    const { markdown, text } = joinTextBlocks(pendingText, registry)
-    if (markdown.trim()) {
-      return {
-        steps,
-        answer: { markdown, text },
-        sources: registry.list,
-        searchResults,
-      }
+  //
+  // 流式期间的正文 = 已 flush 的说明文字（streamedText） + 尚未 flush 的正文，
+  // 保证同一段文字始终待在回答区，不会因为后续思考/工具块而跳进步骤区；
+  // 回答结束时 streamedText 为空，说明文字照旧由 flushPreamble 进 steps。
+  if (streaming) {
+    const trailing = pendingText.length > 0 ? joinTextBlocks(pendingText, registry) : null
+    const parts = trailing ? [...streamedText, trailing] : streamedText
+    const answer =
+      parts.length > 0
+        ? {
+            markdown: parts.map((part) => part.markdown).join(''),
+            text: parts.map((part) => part.text).join(''),
+          }
+        : null
+    return {
+      steps,
+      answer: answer && answer.text ? answer : null,
+      sources: registry.list,
+      searchResults,
     }
   }
 
@@ -404,7 +423,11 @@ export const getTotalThinkingSeconds = (steps: Step[], now: number) => {
   return Math.max(1, Math.round(total / 1000))
 }
 
-/** 折叠区标题 */
+/**
+ * 折叠区标题
+ * hasResponse 缺省取 view.answer !== null：流式期间 answer 包含已经显示过的说明文字，
+ * 因此正文出现后不会再因为后续思考/工具块而回退成「思考中」。
+ */
 export const getAreaTitle = (
   view: ReplyView,
   streaming: boolean,

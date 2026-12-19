@@ -149,6 +149,22 @@ export const usageByProvider = (records: UsageRecord[]): UsageBucket[] =>
     name: record.providerName || record.providerId,
   }))
 
+/** 没有关联会话（旧记录 / 请求未带上会话）时归入这一桶，界面按当前语言显示名称 */
+export const EARLIER_SESSION_KEY = '__earlier__'
+
+export const usageBySession = (
+  records: UsageRecord[],
+  titles: ReadonlyMap<string, string>
+): UsageBucket[] =>
+  groupUsage(records, (record) => {
+    const sessionId = record.sessionId
+    if (!sessionId) {
+      return { key: EARLIER_SESSION_KEY, name: 'Earlier' }
+    }
+    const title = titles.get(sessionId)?.trim()
+    return { key: sessionId, name: title ? title : sessionId }
+  })
+
 export type TrendPart = { key: string; tokens: number }
 export type TrendBucket = { label: string; totalTokens: number; parts: TrendPart[] }
 export type TrendSeries = { key: string; name: string; totalTokens: number }

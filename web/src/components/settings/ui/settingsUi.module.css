@@ -53,6 +53,7 @@
   text-align: start;
   text-decoration: none;
   user-select: none;
+  -webkit-touch-callout: none;
 }
 
 button.row:active,
@@ -121,6 +122,17 @@ a.row:active {
 
 .scrollInner[data-scroll=''] {
   animation: scroll-x var(--scroll-duration, 4s) linear infinite alternate;
+}
+
+/* 设置页在多级页面栈里同时挂载，非当前页（inert）里的滚动动画暂停，省电省 CPU */
+[inert] .scrollInner[data-scroll=''] {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scrollInner[data-scroll=''] {
+    animation: none;
+  }
 }
 
 @keyframes scroll-x {

@@ -16,6 +16,7 @@ import {
   resolveChatTarget,
   resolveMessageTarget,
   resolveNewChatTarget,
+  supportsDeepSeekExtensions,
 } from '../../services/api/chatConfig.js'
 import { useIsMobile } from '../../app/viewport.js'
 import { sendMessage, stopReply, useChatStore } from '../../services/chat/store.js'
@@ -88,6 +89,8 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
           : resolveChatTarget(catalog, DEEPSEEK_DEFAULT_TARGET)) ??
         resolveChatTarget(catalog, DEEPSEEK_DEFAULT_TARGET)!)
   const customEndpoint = currentTarget.providerKind === 'external'
+  // 官方 DeepSeek 的服务端搜索只有受支持的模型能用（Pro 等不支持），此时不显示搜索开关。
+  const showSearch = customEndpoint || supportsDeepSeekExtensions(currentTarget.apiModelId)
   const apiKey = useSettings((state) => state.apiKey)
   const uploadKey = customEndpoint ? null : apiKey
   const setText = (value: string) => setDraftText(sessionId, value)
@@ -184,7 +187,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
     const observer = new ResizeObserver(updateLabels)
     observer.observe(toggles)
     return () => observer.disconnect()
-  }, [customEndpoint, t])
+  }, [customEndpoint, showSearch, t])
 
   const acceptFiles = (files: File[], recentPhotoId?: string) => {
     if (
@@ -583,43 +586,45 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
                     <span className={styles.toggleLabel}>{t('thinkingSwitch')}</span>
                   </button>
                 </Tooltip>
-                <Tooltip
-                  content={
-                    !searchSupported
-                      ? t('externalApiSearchUnsupported')
-                      : customEndpoint
-                        ? apiKey
-                          ? t('externalApiSearchProvidedByDeepSeek')
-                          : t('externalApiSearchNeedsDsKey')
-                        : t('deactivatedSearchTooltip')
-                  }
-                >
-                  <button
-                    type="button"
-                    className={clsx(
-                      styles.toggle,
-                      effectiveSearch && styles.selected
-                    )}
-                    aria-label={t('search')}
-                    aria-pressed={effectiveSearch}
-                    aria-disabled={!searchAvailable}
-                    data-unavailable={searchAvailable ? undefined : ''}
-                    onClick={() => {
-                      if (!searchAvailable) {
-                        showToast(
-                          searchSupported
-                            ? t('externalApiSearchNeedsDsKey')
-                            : t('externalApiSearchUnsupported')
-                        )
-                        return
-                      }
-                      setSearch(!search)
-                    }}
+                {showSearch ? (
+                  <Tooltip
+                    content={
+                      !searchSupported
+                        ? t('externalApiSearchUnsupported')
+                        : customEndpoint
+                          ? apiKey
+                            ? t('externalApiSearchProvidedByDeepSeek')
+                            : t('externalApiSearchNeedsDsKey')
+                          : t('deactivatedSearchTooltip')
+                    }
                   >
-                    <IconGlobeLanguageOutline14 />
-                    <span className={styles.toggleLabel}>{t('search')}</span>
-                  </button>
-                </Tooltip>
+                    <button
+                      type="button"
+                      className={clsx(
+                        styles.toggle,
+                        effectiveSearch && styles.selected
+                      )}
+                      aria-label={t('search')}
+                      aria-pressed={effectiveSearch}
+                      aria-disabled={!searchAvailable}
+                      data-unavailable={searchAvailable ? undefined : ''}
+                      onClick={() => {
+                        if (!searchAvailable) {
+                          showToast(
+                            searchSupported
+                              ? t('externalApiSearchNeedsDsKey')
+                              : t('externalApiSearchUnsupported')
+                          )
+                          return
+                        }
+                        setSearch(!search)
+                      }}
+                    >
+                      <IconGlobeLanguageOutline14 />
+                      <span className={styles.toggleLabel}>{t('search')}</span>
+                    </button>
+                  </Tooltip>
+                ) : null}
             </>
           </div>
           <div className={styles.right}>

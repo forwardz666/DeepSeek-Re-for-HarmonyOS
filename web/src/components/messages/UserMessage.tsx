@@ -31,6 +31,7 @@ export const UserMessage = memo(function UserMessage({
   isFirst,
   isLast,
   busy,
+  searchHighlightNonce = null,
   versions,
   onSelectVersion,
 }: {
@@ -41,6 +42,7 @@ export const UserMessage = memo(function UserMessage({
   isFirst: boolean
   isLast: boolean
   busy: boolean
+  searchHighlightNonce?: number | null
   versions: MessageVersions
   onSelectVersion: SelectMessageVersion
 }) {
@@ -97,7 +99,17 @@ export const UserMessage = memo(function UserMessage({
   }
 
   return (
-    <div className={clsx(styles.container, isFirst && styles.isFirst)}>
+    <div
+      className={clsx(
+        styles.container,
+        isFirst && styles.isFirst,
+        searchHighlightNonce !== null && styles.searchHighlighted
+      )}
+      data-message-id={message.id}
+    >
+      {searchHighlightNonce !== null ? (
+        <div key={searchHighlightNonce} className={styles.searchHighlight} aria-hidden="true" />
+      ) : null}
       {message.files.length > 0 ? (
         <div
           className={clsx(

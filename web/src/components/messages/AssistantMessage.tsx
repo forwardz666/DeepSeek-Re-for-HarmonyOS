@@ -10,7 +10,14 @@ import {
   IconWarningOutline16,
 } from '../base/icons.js'
 import { describeReply } from '../../services/chat/describe.js'
-import { canContinueReply } from '../../services/chat/reply.js'
+import { canContinueExternalReply, canContinueReply } from '../../services/chat/reply.js'
+import {
+  formatCompactTokens,
+  formatElapsed,
+  formatSpeed,
+  formatTtft,
+  getReplyStats,
+} from '../../services/chat/replyStats.js'
 import { continueReply, regenerateReply } from '../../services/chat/store.js'
 import {
   describeReadAloudError,
@@ -51,6 +58,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   isLast,
   streaming,
   busy,
+  searchHighlightNonce = null,
   versions,
   onSelectVersion,
 }: {
@@ -59,10 +67,12 @@ export const AssistantMessage = memo(function AssistantMessage({
   isLast: boolean
   streaming: boolean
   busy: boolean
+  searchHighlightNonce?: number | null
   versions: MessageVersions
   onSelectVersion: SelectMessageVersion
 }) {
   const t = useTranslate()
+  const locale = useSettings((state) => state.locale)
   const customEndpoint = message.providerKind
     ? message.providerKind === 'external'
     : !isDeepSeekProvider(message.providerId)
@@ -72,8 +82,19 @@ export const AssistantMessage = memo(function AssistantMessage({
   const view = useReplyView(message, streaming)
   const panelEntry = useSearchPanel((state) => state.entry)
   const notice = streaming ? null : describeReply(message)
+  // 任务结束后展示用量 / 首 token 延迟 / 速度 / 总耗时（与 BitFun harness 的任务尾行一致）
+  const stats = streaming ? null : getReplyStats(message)
   // 安全拒绝：已下发的思考与正文按协议丢弃，只显示模板答复。
   const refused = message.stopReason === 'refusal'
+  // 第三方接口被输出上限截断、或流在收尾前断开时明确告知，避免把半截回答当完整结果。
+  const incompleteNotice =
+    streaming || refused || message.status === 'error'
+      ? ''
+      : message.stopReason === 'max_tokens'
+        ? t('replyTruncated')
+        : message.incomplete
+          ? t('replyStreamIncomplete')
+          : ''
   const answer = refused ? null : view.answer
   const responseText = [answer?.text, notice?.presentation === 'response' ? notice.text : null]
     .filter(Boolean)
@@ -166,7 +187,13 @@ export const AssistantMessage = memo(function AssistantMessage({
     })
   }, [message.externalSearch?.results])
   return (
-    <div className={styles.message}>
+    <div
+      className={clsx(styles.message, searchHighlightNonce !== null && styles.searchHighlighted)}
+      data-message-id={message.id}
+    >
+      {searchHighlightNonce !== null ? (
+        <div key={searchHighlightNonce} className={styles.searchHighlight} aria-hidden="true" />
+      ) : null}
       {refused ? null : (
         <ReplyArea
           message={message}
@@ -324,6 +351,11 @@ export const AssistantMessage = memo(function AssistantMessage({
               </span>
             </div>
           ) : null}
+          {incompleteNotice ? (
+            <div className={styles.truncatedHint} role="status">
+              {incompleteNotice}
+            </div>
+          ) : null}
         </div>
         {android ? (
           <AndroidTextSelection
@@ -458,7 +490,7 @@ export const AssistantMessage = memo(function AssistantMessage({
               }}
             />
           </div>
-          {isLast && !customEndpoint && canContinueReply(message) ? (
+          {isLast && (customEndpoint ? canContinueExternalReply(message) : canContinueReply(message)) ? (
             <Button
               variant="outlined"
               size="s"
@@ -474,6 +506,44 @@ export const AssistantMessage = memo(function AssistantMessage({
           ) : null}
         </div>
       )}
+      {!streaming && stats ? (
+        <div className={styles.replyStats}>
+          {stats.totalTokens !== undefined ? (
+            <span className={styles.replyStat}>
+              <span className={styles.statRing} aria-hidden="true" />
+              <span>
+                {stats.estimated ? '≈' : ''}
+                {formatCompactTokens(stats.totalTokens)}
+              </span>
+            </span>
+          ) : null}
+          {stats.ttftMs !== undefined ? (
+            <span className={styles.replyStat}>TTFT {formatTtft(stats.ttftMs, locale)}</span>
+          ) : null}
+          {stats.speed !== undefined ? (
+            <span className={styles.replyStat}>
+              <svg
+                className={styles.statBars}
+                width="12"
+                height="12"
+                viewBox="0 0 12 12"
+                fill="currentColor"
+                aria-hidden="true"
+              >
+                <rect x="1" y="7" width="2" height="4" rx="0.6" />
+                <rect x="5" y="4.5" width="2" height="6.5" rx="0.6" />
+                <rect x="9" y="2" width="2" height="9" rx="0.6" />
+              </svg>
+              {formatSpeed(stats.speed)} t/s
+            </span>
+          ) : null}
+          <span className={styles.replyStatsSpacer} />
+          <span className={styles.replyStatsCaveat}>{t('replyAiDisclaimer')}</span>
+          {stats.durationMs !== undefined ? (
+            <span className={styles.replyStat}>{formatElapsed(stats.durationMs, locale)}</span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   )
 })

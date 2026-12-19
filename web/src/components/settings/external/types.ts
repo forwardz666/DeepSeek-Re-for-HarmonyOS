@@ -13,6 +13,9 @@ export type EditableModel = {
   enabled: boolean
   supportsThinking: boolean
   vision: boolean
+  /** 目录给出的上下文窗口与最大输出（tokens）；手动添加的模型可以没有 */
+  contextWindow?: number
+  maxOutputTokens?: number
 }
 
 /** 「服务商与模型」页里可编辑的服务商草稿 */

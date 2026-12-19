@@ -18,7 +18,8 @@ import type { SessionSummary } from '../../services/chat/types.js'
 import { IconButton } from '../base/IconButton.js'
 import { showToast } from '../base/toastState.js'
 import { openSettings } from '../settings/settingsDialogState.js'
-import { closeMobileSider, useMobileSider } from './mobileSiderState.js'
+import { closeMobileSider, openDrawerSearch, useMobileSider } from './mobileSiderState.js'
+import { AndroidContentSearch } from './AndroidContentSearch.js'
 import { SessionActionDialog } from './SessionActionDialog.js'
 import { SessionItem } from './SessionItem.js'
 import { SiderScrollbar } from './SiderScrollbar.js'
@@ -34,6 +35,8 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
   const activeId = useChatStore((state) => state.activeId)
   const pinnedIds = useSettings((state) => state.pinnedSessions)
   const androidDrawer = Boolean(mobile && android)
+  const drawerSearchOpen = useMobileSider((state) => state.searchOpen)
+  const showAndroidSearch = Boolean(androidDrawer && drawerSearchOpen)
   const [query, setQuery] = useState('')
   // 桌面（非抽屉）布局原先没有搜索入口：手机上搜索框常驻侧栏顶部，PC 上
   // 只剩标题和收起按钮，用户找不到搜索。改成标题左侧一个放大镜按钮，
@@ -93,7 +96,7 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
       observer.disconnect()
       list.removeEventListener('scroll', update)
     }
-  }, [])
+  }, [showAndroidSearch])
   const [deleting, setDeleting] = useState<SessionSummary[]>([])
   const deleteOne = useCallback((session: SessionSummary) => setDeleting([session]), [])
   const togglePinned = useCallback(
@@ -120,10 +123,10 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
   }, [])
 
   useEffect(() => {
-    if (!drawerOpen) {
+    if (!drawerOpen || drawerSearchOpen) {
       closeSelection()
     }
-  }, [closeSelection, drawerOpen])
+  }, [closeSelection, drawerOpen, drawerSearchOpen])
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
@@ -149,6 +152,14 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
     }
   }, [])
 
+  if (showAndroidSearch) {
+    return (
+      <div className={clsx(styles.sider, styles.mobile)}>
+        <AndroidContentSearch />
+      </div>
+    )
+  }
+
   return (
     <div className={clsx(styles.sider, mobile && styles.mobile)}>
       {selecting ? (
@@ -164,16 +175,15 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
           />
         </div>
       ) : androidDrawer ? (
-        <label className={styles.search}>
+        <button
+          type="button"
+          className={styles.search}
+          aria-label={t('androidSearchChats')}
+          onClick={openDrawerSearch}
+        >
           <IconSearchOutline16 />
-          <input
-            type="search"
-            placeholder={t('androidSearchChats')}
-            aria-label={t('androidSearchChats')}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </label>
+          <span className={styles.searchPlaceholder}>{t('androidSearchChats')}</span>
+        </button>
       ) : (
         <>
           <div className={styles.top}>
@@ -432,6 +442,7 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
 export const MobileSider = memo(function MobileSider() {
   const t = useTranslate()
   const open = useMobileSider((state) => state.open)
+  const drawerSearchOpen = useMobileSider((state) => state.searchOpen)
   const drawer = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (drawer.current) {
@@ -443,7 +454,7 @@ export const MobileSider = memo(function MobileSider() {
   }
   return (
     <>
-      {open ? (
+      {open && !drawerSearchOpen ? (
         <div
           className={styles.drawerMask}
           role="button"

@@ -21,6 +21,9 @@
 }
 
 [data-android] .frame {
+  position: fixed;
+  inset: 0;
+  height: auto;
   --drawer-edge: calc(100% - 79.6px);
   --drawer-progress: 0;
   --drawer-radius: 0px;
@@ -28,10 +31,16 @@
   touch-action: pan-y;
 }
 
-@media (min-width: 459.6px) {
+/* 与官方 Android 端一致：抽屉宽度上限为 326dp（窄屏手机保持 calc(100% - 79.6px)） */
+@media (min-width: 405.6px) {
   [data-android] .frame {
-    --drawer-edge: 380px;
+    --drawer-edge: 326px;
   }
+}
+
+/* 抽屉内容搜索页：模态抽屉展开至全宽，将主对话平滑推至右侧视野外 */
+[data-android] .frame[data-drawer-search='true'] {
+  --drawer-edge: calc(100% - 0px);
 }
 
 /* 抽屉动画的变量只用于外层，避免每次移动把它们传给消息树。 */
@@ -55,23 +64,23 @@
   pointer-events: none;
 }
 
-[data-android] .frame[data-drawer-open='true'],
-[data-android] .frame[data-drawer-dragging] {
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-open='true'],
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-dragging] {
   --drawer-transform: translateX(calc(var(--drawer-edge) * var(--drawer-progress)))
     scale(calc(1 - 0.0504 * var(--drawer-progress)));
 }
 
-[data-android] .frame[data-drawer-open='true']::before,
-[data-android] .frame[data-drawer-dragging]::before {
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-open='true']::before,
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-dragging]::before {
   visibility: visible;
 }
 
-[data-android] .frame[data-drawer-open='true'] {
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-open='true'] {
   --drawer-progress: 1;
   --drawer-radius: 36px;
 }
 
-[data-android] .frame[data-drawer-dragging] {
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-dragging] {
   --drawer-transition: 0ms;
 }
 
@@ -81,7 +90,7 @@
   transform: var(--drawer-transform, none);
 }
 
-/* 单独绘制阴影，动画期间只改变它的位置和透明度。 */
+/* 单独绘制阴影，仅在抽屉展开或拖动期间可见并提升合成层，静止关闭时释放显存。 */
 [data-android] .frame::after {
   content: '';
   position: absolute;
@@ -90,11 +99,18 @@
   border-radius: 36px;
   box-shadow: -7px 3px 33px rgb(0 0 0 / 0.12);
   opacity: var(--drawer-progress);
+  visibility: hidden;
   pointer-events: none;
-  will-change: transform, opacity;
   transition:
     transform var(--drawer-transition),
-    opacity var(--drawer-transition);
+    opacity var(--drawer-transition),
+    visibility var(--drawer-transition);
+}
+
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-open='true']::after,
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-dragging]::after {
+  visibility: visible;
+  will-change: transform, opacity;
 }
 
 [data-android] .main {
@@ -111,8 +127,8 @@
     border-radius var(--drawer-transition);
 }
 
-[data-android] .frame[data-drawer-open='true'] .main,
-[data-android] .frame[data-drawer-dragging] .main {
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-open='true'] .main,
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-dragging] .main {
   will-change: transform;
 }
 
@@ -124,8 +140,103 @@
   border-radius: inherit;
   background: var(--dsw-alias-bg-base);
   opacity: calc(0.7 * var(--drawer-progress));
-  transition: opacity var(--drawer-transition);
+  visibility: hidden;
+  transition:
+    opacity var(--drawer-transition),
+    visibility var(--drawer-transition);
   pointer-events: none;
+}
+
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-open='true'] .main::after,
+[data-android] .frame[data-drawer-layout='modal'][data-drawer-dragging] .main::after {
+  visibility: visible;
+}
+
+/* 横屏/平板（>= 840px）改为左右并排分栏，关闭模态抽屉圆角缩放、蒙层和全屏阴影。 */
+[data-android] .frame[data-drawer-layout='side'] {
+  --drawer-edge: 326px;
+  --drawer-progress: 0;
+  --drawer-radius: 0px;
+  --drawer-transform: none;
+  touch-action: auto;
+}
+
+[data-android] .frame[data-drawer-layout='side']::before,
+[data-android] .frame[data-drawer-layout='side']::after,
+[data-android] .frame[data-drawer-layout='side'] .main::after {
+  display: none;
+}
+
+[data-android] .frame[data-drawer-layout='side'] .main {
+  transform: none;
+  border-radius: 0;
+  will-change: auto;
+  transition: none;
+}
+
+/*
+ * Android 宽屏（>= 840dp）：左侧 326dp 固定分栏，可通过顶栏按钮平滑展开/收起。
+ * Sider.module.css 属受保护目录，这里用 Frame 内已有的 data-android-drawer 属性做作用域覆盖，
+ * 保持与官方 App 一致的抽屉分区行为。
+ */
+[data-android] .frame[data-drawer-layout='side'] > [data-android-drawer] {
+  position: relative;
+  top: auto;
+  bottom: auto;
+  left: auto;
+  z-index: 3;
+  flex: 0 0 auto;
+  width: 326px;
+  height: 100%;
+  margin-left: -326px;
+  padding-top: var(--android-status-inset, 0px);
+  padding-bottom: var(--android-button-nav-inset, 0px);
+  border-right: 1px solid transparent;
+  transform: none;
+  visibility: hidden;
+  pointer-events: none;
+  will-change: auto;
+  transition:
+    margin-left 200ms cubic-bezier(0.2, 0, 0, 1),
+    border-right-color 200ms cubic-bezier(0.2, 0, 0, 1),
+    visibility 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+[data-android]
+  .frame[data-drawer-layout='side'][data-drawer-open='true']
+  > [data-android-drawer] {
+  margin-left: 0;
+  border-right-color: var(--dsw-alias-border-l2);
+  visibility: visible;
+  pointer-events: auto;
+}
+
+[data-android] .frame[data-drawer-layout='side'] > [data-android-drawer]::after {
+  display: none;
+}
+
+/* 宽屏侧栏内打开内容搜索时整屏显示，保持与手机端抽屉搜索一致的交互 */
+[data-android]
+  .frame[data-drawer-layout='side'][data-drawer-open='true'][data-drawer-search='true']
+  > [data-android-drawer] {
+  position: absolute;
+  inset: 0;
+  z-index: 800;
+  width: 100%;
+  height: 100%;
+  margin-left: 0;
+  border-right: 0;
+}
+
+/* 分栏模式不需要抽屉遮罩，避免遮住并阻断主对话区域 */
+[data-android] .frame[data-drawer-layout='side'] > [role='button'] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-android] .frame[data-drawer-layout='side'] > [data-android-drawer] {
+    transition: none;
+  }
 }
 
 .saveError {

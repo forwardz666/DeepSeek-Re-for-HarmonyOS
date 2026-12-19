@@ -363,12 +363,24 @@
 [data-android] .wrapper {
   --input-padding-top: 14.75px;
   flex-shrink: 0;
+  max-height: calc(
+    var(--app-default-viewport-height) - 120px - var(--android-button-nav-inset, 0px)
+  );
   border-color: color-mix(in srgb, currentColor 7%, transparent);
   border-radius: 30px;
   font-size: 16.75px;
   box-shadow:
     0 10px 22px rgb(0 0 0 / 7%),
     0 1px 4px rgb(0 0 0 / 4%);
+}
+
+[data-android] .textareaWrapper {
+  min-height: 0;
+}
+
+[data-android] .attachments,
+[data-android] .functionRow {
+  flex-shrink: 0;
 }
 
 .androidPreview,
@@ -520,6 +532,19 @@
 
 [data-android] .mirror {
   max-height: calc(var(--line-height) * 7);
+}
+
+@media (max-height: 480px) {
+  [data-android] .wrapper {
+    max-height: calc(
+      var(--app-default-viewport-height) - 68px - var(--android-status-inset, 0px) -
+        var(--android-button-nav-inset, 0px)
+    );
+  }
+
+  [data-android] .mirror {
+    max-height: calc(var(--line-height) * 3);
+  }
 }
 
 [data-android] .textarea {

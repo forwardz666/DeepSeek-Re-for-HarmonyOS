@@ -15,6 +15,7 @@ export type RegistryModel = {
   id: string
   name: string
   context?: number
+  output?: number
   reasoning: boolean
   tools: boolean
   vision: boolean
@@ -76,12 +77,14 @@ const parseModels = (value: unknown): RegistryModel[] => {
     }
     const limit = isRecord(item.limit) ? item.limit : {}
     const contextValue = typeof limit.context === 'number' ? limit.context : item.context
+    const outputValue = typeof limit.output === 'number' ? limit.output : item.output
     const modalities = isRecord(item.modalities) ? item.modalities : {}
     const inputs = Array.isArray(modalities.input) ? modalities.input : []
     models.push({
       id,
       name: asString(item.name) || id,
       context: typeof contextValue === 'number' && contextValue > 0 ? contextValue : undefined,
+      output: typeof outputValue === 'number' && outputValue > 0 ? outputValue : undefined,
       reasoning: item.reasoning === true,
       tools: item.tool_call === true,
       vision: inputs.includes('image'),

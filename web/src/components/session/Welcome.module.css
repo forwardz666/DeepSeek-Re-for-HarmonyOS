@@ -29,6 +29,12 @@
 }
 
 [data-android] .welcome {
+  flex: 1;
+  min-height: 0;
+  justify-content: flex-end;
+  width: 100%;
+  max-width: 792px;
+  margin: 0 auto;
   padding: 0 12px var(--android-composer-bottom);
 }
 
@@ -37,6 +43,7 @@
 }
 
 [data-android] .container {
+  flex-direction: column;
   touch-action: none;
 }
 
@@ -66,6 +73,25 @@
 
 [data-android] .greetingText {
   display: block;
+}
+
+@media (max-height: 460px) {
+  [data-android] .greeting {
+    gap: 8px;
+    transform: none;
+    font-size: 16px;
+    line-height: 22px;
+
+    img {
+      width: 32px;
+    }
+  }
+}
+
+@media (max-height: 320px) {
+  [data-android][data-keyboard] .greeting {
+    display: none;
+  }
 }
 
 @media (max-width: 439px) {

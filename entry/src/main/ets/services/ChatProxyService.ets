@@ -403,7 +403,16 @@ export class ChatProxyService {
           return
         }
         console.error(`chat proxy request failed: ${JSON.stringify(err)}`)
-        this.fail(entry, JSON.stringify(err))
+        // 传输层错误（对端重置、读流失败等）：只把可读原因交给 Web，完整诊断信息留在 hilog，
+        // 不把整段 BusinessError JSON 显示到回答区；不传 code，Web 会按网络异常处理并自动重试。
+        const reason = typeof err.message === 'string' && err.message !== ''
+          ? err.message
+          : 'Network request failed'
+        const transportCode = typeof err.code === 'number' ? err.code : 0
+        this.fail(
+          entry,
+          transportCode > 0 ? `${reason} (${transportCode})` : reason
+        )
       })
     return id
   }

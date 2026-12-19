@@ -2,6 +2,8 @@
 
 # DeepSeek App Replica
 
+> 本目录是上游 Android 版 Web 客户端的说明；**HarmonyOS 适配版** 见仓库根目录 [README](../README.md)（构建、安装与鸿蒙侧改动都在那里）。
+
 尽可能复刻 DeepSeek 官方手机端（Android）交互与视觉体验的客户端
 
 [![Release](https://img.shields.io/github/v/release/LiJiaHua1024/deepseek-app-replica?style=flat-square&color=2563eb&label=Release)](https://github.com/LiJiaHua1024/deepseek-app-replica/releases/latest)

@@ -111,6 +111,8 @@ export const saveProviderDraft = (): SaveDraftResult => {
         displayName: model.displayName.trim() || apiModelId,
         enabled: model.enabled,
         capabilities: { thinking: model.supportsThinking, vision: model.vision },
+        ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+        ...(model.maxOutputTokens ? { maxOutputTokens: model.maxOutputTokens } : {}),
       })
       savedProviderModels.push({
         ...model,

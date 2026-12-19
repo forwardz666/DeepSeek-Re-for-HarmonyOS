@@ -203,30 +203,66 @@ const openMessageStream = (apiKey: string, body: CreateMessageRequest, signal: A
     signal,
   })
 
+const DEEPSEEK_EXTENSION_UNAVAILABLE =
+  /\b(?:server-side tool calls|deepseek_web_search|deepseek_read_url|title generation)\b.*\bunavailable for model\b/i
+
+const DEEPSEEK_EXTENSION_INPUT_TOO_LONG =
+  /\buser input too long, \d+ tokens exceeds max 32768 tokens\b/i
+
+const stripDeepSeekExtensions = (body: CreateMessageRequest): CreateMessageRequest => ({
+  ...body,
+  tools: undefined,
+  safety_check: undefined,
+  title: undefined,
+  messages: body.messages.map((message) => {
+    if (message.role !== 'assistant') {
+      return message
+    }
+    return {
+      ...message,
+      content: message.content.filter(
+        (block) => block.type === 'text' || block.type === 'thinking'
+      ),
+    }
+  }),
+})
+
 const withDeepSeekExtensionsFallback = (
   body: CreateMessageRequest,
-  send: (requestBody: CreateMessageRequest) => Promise<Response>
+  send: (requestBody: CreateMessageRequest) => Promise<Response>,
+  onExtensionsFallback?: () => void
 ) =>
   send(body).catch((error: unknown) => {
     if (
       !(body.tools?.length || body.safety_check || body.title?.enabled) ||
       !(error instanceof ApiError) ||
       error.status !== 400 ||
-      !/\buser input too long, \d+ tokens exceeds max 32768 tokens\b/i.test(error.message)
+      !(
+        DEEPSEEK_EXTENSION_INPUT_TOO_LONG.test(error.message) ||
+        DEEPSEEK_EXTENSION_UNAVAILABLE.test(error.message)
+      )
     ) {
       throw error
     }
-    // 扩展模式在生成前拒绝长输入时，用同一协议的基础模式发送同一上下文。
-    return send({ ...body, tools: undefined, safety_check: undefined, title: undefined })
+    onExtensionsFallback?.()
+    // 扩展模式在生成前被拒绝时，用同一协议的基础模式发送同一上下文。
+    return send(stripDeepSeekExtensions(body))
   })
 
 /**
  * POST /anthropic/v1/messages（stream: true），逐个产出流式事件，收到 message_stop 时结束。
  * ping、保活注释与无法解析的内容不产出；中止请求时抛出 signal 的 AbortError。
  */
-async function* streamMessage(apiKey: string, body: CreateMessageRequest, signal: AbortSignal) {
-  const response = await withDeepSeekExtensionsFallback(body, (requestBody) =>
-    openMessageStream(apiKey, requestBody, signal)
+async function* streamMessage(
+  apiKey: string,
+  body: CreateMessageRequest,
+  signal: AbortSignal,
+  onExtensionsFallback?: () => void
+) {
+  const response = await withDeepSeekExtensionsFallback(
+    body,
+    (requestBody) => openMessageStream(apiKey, requestBody, signal),
+    onExtensionsFallback
   )
   yield* readAnthropicStream(response, signal)
 }
@@ -278,28 +314,36 @@ async function* readStreamPayloads(response: Response, signal: AbortSignal, tag 
     )
     throw await readErrorResponse(response, 'protocol', '')
   }
-  for await (const { event: eventName, data } of readServerSentEvents(response.body, signal)) {
-    signal.throwIfAborted()
-    if (data === '[DONE]') {
-      yield { done: true } as const
-      return
-    }
-    let payload: unknown
-    try {
-      payload = JSON.parse(data)
-    } catch {
-      if (eventName !== 'error') {
-        continue
+  try {
+    for await (const { event: eventName, data } of readServerSentEvents(response.body, signal)) {
+      signal.throwIfAborted()
+      if (data === '[DONE]') {
+        yield { done: true } as const
+        return
       }
+      let payload: unknown
+      try {
+        payload = JSON.parse(data)
+      } catch {
+        if (eventName !== 'error') {
+          continue
+        }
+      }
+      if (isErrorBody(payload)) {
+        const { message, code } = payload.error
+        throw new ApiError('stream', message, undefined, typeof code === 'string' ? code : undefined)
+      }
+      if (eventName === 'error' && !payload) {
+        throw new ApiError('stream', data)
+      }
+      yield { done: false, payload, eventName, data } as const
     }
-    if (isErrorBody(payload)) {
-      const { message, code } = payload.error
-      throw new ApiError('stream', message, undefined, typeof code === 'string' ? code : undefined)
+  } catch (error) {
+    if (signal.aborted || error instanceof ApiError) {
+      throw error
     }
-    if (eventName === 'error' && !payload) {
-      throw new ApiError('stream', data)
-    }
-    yield { done: false, payload, eventName, data } as const
+    // 读流途中底层网络错误（连接重置/中断）统一归为 network，供上层自动重试或续写。
+    throw new ApiError('network', error instanceof Error ? error.message : String(error))
   }
   signal.throwIfAborted()
 }
@@ -438,14 +482,18 @@ const openAndroidChat = (
       case 'error': {
         // 原生在服务端已应答但状态码非 2xx 时会先补发 headers 并带上真实
         // 状态码。用它构造错误，避免把鉴权/限流/参数错误误报成「网络异常」。
+        // 没有 HTTP 状态码的错误来自传输层（连接重置、读流失败等），按网络错误处理，
+        // 不再把原生 BusinessError 的整段 JSON 原样显示到回答区。
         const status = typeof chunk.code === 'number' ? chunk.code : undefined
         fail(
-          new ApiError(
-            'http',
-            chunk.message ?? '',
-            status,
-            status !== undefined ? `http_${status}` : undefined
-          )
+          status !== undefined
+            ? new ApiError(
+                'http',
+                chunk.message ?? '',
+                status,
+                `http_${status}`
+              )
+            : new ApiError('network', chunk.message ?? '')
         )
         break
       }
@@ -472,7 +520,8 @@ export const streamChatMessage = (
   body: CreateMessageRequest,
   signal: AbortSignal,
   toolExecutor?: ClientToolExecutor,
-  sessionId?: string
+  sessionId?: string,
+  options?: { onExtensionsFallback?: () => void }
 ) => {
   if (config.endpoint) {
     // 服务商地址可能只填了 base URL（如 OpenCode Go 的 .../openai/v1），
@@ -511,13 +560,27 @@ export const streamChatMessage = (
         )
       }
     }
-    return streamCompatibleMessage(targetConfig, body, signal, false, sessionId)
+    return streamCompatibleMessage(
+      targetConfig,
+      body,
+      signal,
+      false,
+      sessionId,
+      options?.onExtensionsFallback
+    )
   }
   if (config.format === 'messages') {
-    return streamMessage(apiKey, body, signal)
+    return streamMessage(apiKey, body, signal, options?.onExtensionsFallback)
   }
   const endpoint = `${API_ORIGIN}${CHAT_API_PATHS[config.format]}`
-  return streamCompatibleMessage({ ...config, endpoint, apiKey }, body, signal, true, sessionId)
+  return streamCompatibleMessage(
+    { ...config, endpoint, apiKey },
+    body,
+    signal,
+    true,
+    sessionId,
+    options?.onExtensionsFallback
+  )
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -985,6 +1048,7 @@ async function* streamResponsesWithTools(
     const calls = new Map<string, ResponsesToolCall>()
     let complete = false
     let frameCount = 0
+    let itemDone = false
     let roundUsage: MessageUsage | undefined
     try {
       if (!response.ok) {
@@ -1010,6 +1074,9 @@ async function* streamResponsesWithTools(
         }
         if (packet.eventName === 'error') {
           throw new ApiError('stream', packet.data)
+        }
+        if (frame.itemDone) {
+          itemDone = true
         }
         if (frame.usage) {
           roundUsage = mergeUsage(roundUsage, frame.usage)
@@ -1066,14 +1133,24 @@ async function* streamResponsesWithTools(
     if (toolCalls.length === 0) {
       // 最后一轮：闭合当前块并把缓冲的正文/思考交给界面。
       yield* blocks.finish()
+      // 没有 completed/incomplete/[DONE]，也没有正文项完成标记 → 连接被提前断开。
+      const incomplete = !complete && frameCount > 0 && !itemDone
       yield {
         type: 'message_delta',
-        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        delta: {
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          ...(incomplete ? { incomplete: true } : {}),
+        },
         ...(totalUsage ? { usage: totalUsage } : {}),
       }
       yield { type: 'message_stop' }
       return
     }
+
+    // 工具轮：先闭合本轮已开的文本/思考块，下一轮的块才会另起 index；
+    // 否则工具后的正文会被并进工具前的块（回答被当成工具前的正文塞进步骤区）。
+    yield* blocks.finish()
 
     // 工具轮：本轮内容已在循环内逐帧下发，这里只需收尾。
 
@@ -1287,10 +1364,14 @@ async function* streamChatWithTools(
 const toolCalls = [...calls.values()]
     if (toolCalls.length === 0) {
       yield* blocks.finish()
-      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null }, ...(totalUsage ? { usage: totalUsage } : {}) }
+      // 没有 finish_reason/[DONE] 就断流：保留内容并标记不完整。
+      const incomplete = !complete && frameCount > 0 && stop === undefined
+      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null, ...(incomplete ? { incomplete: true } : {}) }, ...(totalUsage ? { usage: totalUsage } : {}) }
       yield { type: 'message_stop' }
       return
     }
+    // 工具轮：先闭合本轮已开的文本/思考块，下一轮的块才会另起 index。
+    yield* blocks.finish()
     // 工具轮：本轮内容已在循环内逐帧下发，这里只需收尾。
     if (round > MAX_TOOL_ROUNDS) throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
     const executable = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND)
@@ -1490,10 +1571,14 @@ async function* streamAnthropicWithTools(
     )
     if (toolCalls.length === 0) {
       yield* blocks.finish()
-      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null }, ...(totalUsage ? { usage: totalUsage } : {}) }
+      // 没有 message_stop / finish_reason 就断流：保留内容并标记不完整。
+      const incomplete = !complete && frameCount > 0 && stop === undefined
+      yield { type: 'message_delta', delta: { stop_reason: stop && stop !== 'tool_use' ? stop : 'end_turn', stop_sequence: null, ...(incomplete ? { incomplete: true } : {}) }, ...(totalUsage ? { usage: totalUsage } : {}) }
       yield { type: 'message_stop' }
       return
     }
+    // 工具轮：先闭合本轮已开的文本/思考块，下一轮的块才会另起 index。
+    yield* blocks.finish()
     // 工具轮：本轮内容已在循环内逐帧下发，这里只需收尾。
     if (round > MAX_TOOL_ROUNDS) throw new ApiError('protocol', { key: 'externalToolLimitReached', params: { count: MAX_TOOL_ROUNDS } })
     const executable = toolCalls.slice(0, MAX_TOOL_CALLS_PER_ROUND)
@@ -1552,7 +1637,8 @@ async function* streamCompatibleMessage(
   body: CreateMessageRequest,
   signal: AbortSignal,
   deepSeek: boolean,
-  sessionId?: string
+  sessionId?: string,
+  onExtensionsFallback?: () => void
 ): AsyncGenerator<MessageStreamEvent> {
   const { endpoint, format, apiKey } = config
   const serialize = (requestBody: CreateMessageRequest) =>
@@ -1594,7 +1680,7 @@ async function* streamCompatibleMessage(
     const response = native
       ? await native.response
       : deepSeek
-        ? await withDeepSeekExtensionsFallback(body, send)
+        ? await withDeepSeekExtensionsFallback(body, send, onExtensionsFallback)
         : await send(body)
     if (!response.ok) {
       throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
@@ -1611,6 +1697,7 @@ async function* streamCompatibleMessage(
     let complete = false
     let frameCount = 0
     let textSeen = false
+    let itemDone = false
     for await (const packet of readStreamPayloads(response, signal)) {
       if (packet.done) {
         // [DONE] 代表服务端已正常收尾（chat 与 responses 都适用）。
@@ -1624,6 +1711,9 @@ async function* streamCompatibleMessage(
       }
       if (packet.eventName === 'error') {
         throw new ApiError('stream', packet.data)
+      }
+      if (frame.itemDone) {
+        itemDone = true
       }
       // response.completed 的 fallback 会从 response.output 再取一遍正文，
       // 本轮如果已经通过 delta / output_item.done 收到过正文就不再重复追加。
@@ -1676,12 +1766,21 @@ async function* streamCompatibleMessage(
     if (!complete && frameCount === 0) {
       throw new ApiError('interrupted', '')
     }
+    // 收到过内容但没有任何收尾标记（chat 的 finish_reason/[DONE]，responses 的
+    // completed/incomplete/正文项 done）就连接关闭：保留已收到的内容并标记不完整，
+    // 避免把半截回答当成正常结束（思考中途断流时表现为「只有思考、没有正文」）。
+    const incomplete = !complete && frameCount > 0 && stop === undefined && !itemDone
     if (block) {
       yield { type: 'content_block_stop', index }
     }
     yield {
       type: 'message_delta',
-      delta: { stop_reason: stop ?? 'end_turn', stop_sequence: null, title },
+      delta: {
+        stop_reason: stop ?? 'end_turn',
+        stop_sequence: null,
+        title,
+        ...(incomplete ? { incomplete: true } : {}),
+      },
       usage,
     }
     yield { type: 'message_stop' }

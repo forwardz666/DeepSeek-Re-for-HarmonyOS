@@ -135,6 +135,8 @@ type OpenAIFrame = {
   thinking?: string
   stop?: StopReason
   done?: boolean
+  /** 收到过「正文消息产出完毕」的标记：部分网关不发送 response.completed，靠它判断正常收尾 */
+  itemDone?: boolean
   usage?: MessageUsage
   title?: string
   error?: { message: string; code?: string }
@@ -257,6 +259,7 @@ const openAIUsage = (value: unknown, format: OpenAIFormat): MessageUsage | undef
 const stopReasons: Record<string, StopReason> = {
   stop: 'end_turn',
   length: 'max_tokens',
+  max_tokens: 'max_tokens',
   tool_calls: 'tool_use',
   function_call: 'tool_use',
   content_filter: 'refusal',
@@ -398,6 +401,9 @@ const readResponseFrame = (
     case 'response.output_text.delta':
     case 'response.refusal.delta':
       return { text: asString(payload.delta) }
+    // 只标记「正文已输出完」；思考类 done 事件不算，避免截断在思考阶段时误判为完成。
+    case 'response.output_text.done':
+      return { itemDone: true }
     // 思考增量：OpenAI 标准事件，以及部分网关把增量挂在 response.delta /
     // response.reasoning.delta 上的变体。
     case 'response.reasoning_text.delta':
@@ -473,7 +479,7 @@ const readResponseFrame = (
       if (text === undefined) {
         return {}
       }
-      return payload.type === 'response.output_item.done' ? { text } : {}
+      return payload.type === 'response.output_item.done' ? { text, itemDone: true } : {}
     }
     case 'response.function_call_arguments.delta':
       return {

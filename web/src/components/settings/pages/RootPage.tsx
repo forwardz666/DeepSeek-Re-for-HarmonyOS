@@ -35,7 +35,7 @@ export const RootPage = ({ openPage }: { openPage: (page: SettingsPage) => void 
   const themePreference = useSettings((state) => state.themePreference)
   const ttsVoice = useSettings((state) => state.ttsVoice)
   const diagCount = useDiag().entries.length
-  const { update, busy: updateBusy, fallback: updateFallback } = useAppUpdate()
+  const { update, busy: updateBusy } = useAppUpdate()
   const current = resolveCurrentNewChatTarget()
 
   const themeLabel =
@@ -138,9 +138,7 @@ export const RootPage = ({ openPage }: { openPage: (page: SettingsPage) => void 
             arrow={false}
           />
         ) : null}
-        {updateFallback || update.phase === 'ready' ? (
-          <SettingsRow label={t('updateOpenReleases')} icon={<IconLinkOutline16 />} href={releasesUrl} />
-        ) : null}
+        <SettingsRow label={t('updateOpenReleases')} icon={<IconLinkOutline16 />} href={releasesUrl} />
         <SettingsRow
           label={tr('协议与权限', 'Agreements & permissions')}
           icon={<PolicyIcon />}

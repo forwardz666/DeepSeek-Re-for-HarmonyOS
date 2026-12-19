@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from 'react'
+import { useRef, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { openAndroidPage } from '../../../app/openAndroidPage.js'
 import { IconChevronRightOutline14 } from '../../base/icons.js'
 import { ScrollingText } from './ScrollingText.js'
@@ -33,17 +33,32 @@ export const SettingsRow = ({
   disabled = false,
   arrow = Boolean(onClick || href),
 }: SettingsRowProps) => {
-  const longPress = useRef<{ timer: number; fired: boolean }>({ timer: 0, fired: false })
+  const longPress = useRef<{ timer: number; fired: boolean; x: number; y: number }>({
+    timer: 0,
+    fired: false,
+    x: 0,
+    y: 0,
+  })
 
   const pressHandlers = onLongPress
     ? {
-        onPointerDown: () => {
+        onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => {
           longPress.current.fired = false
+          longPress.current.x = event.clientX
+          longPress.current.y = event.clientY
           window.clearTimeout(longPress.current.timer)
           longPress.current.timer = window.setTimeout(() => {
             longPress.current.fired = true
             onLongPress()
           }, 480)
+        },
+        // 手指移动超过 10px 视为滑动/滚动起手，取消长按，避免误弹删除确认框
+        onPointerMove: (event: ReactPointerEvent<HTMLButtonElement>) => {
+          const dx = event.clientX - longPress.current.x
+          const dy = event.clientY - longPress.current.y
+          if (dx * dx + dy * dy > 100) {
+            window.clearTimeout(longPress.current.timer)
+          }
         },
         onPointerUp: () => window.clearTimeout(longPress.current.timer),
         onPointerLeave: () => window.clearTimeout(longPress.current.timer),

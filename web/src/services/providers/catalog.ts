@@ -1,5 +1,4 @@
 import { openDB, type IDBPDatabase } from 'idb'
-import { MODELS_DEV_CATALOG_JSON } from '../../data/modelsDevCatalog.js'
 
 /**
  * models.dev 供应商目录（内置精简快照 + 联网刷新）。
@@ -133,19 +132,27 @@ export const normalizeCatalog = (
 }
 
 let builtIn: ProviderCatalog | null = null
+let builtInLoading: Promise<ProviderCatalog> | null = null
 
-/** 内置快照（随包发布，离线可用） */
-export const builtInCatalog = (): ProviderCatalog => {
-  if (!builtIn) {
+/**
+ * 内置快照（随包发布，离线可用）。
+ * 用动态 import 让约 0.9MB 的目录数据进异步 chunk，不占主包、不拖启动。
+ */
+const loadBuiltInCatalog = (): Promise<ProviderCatalog> => {
+  if (builtIn) {
+    return Promise.resolve(builtIn)
+  }
+  builtInLoading ??= import('../../data/modelsDevCatalog.js').then((module) => {
     let parsed: unknown = null
     try {
-      parsed = JSON.parse(MODELS_DEV_CATALOG_JSON) as unknown
+      parsed = JSON.parse(module.MODELS_DEV_CATALOG_JSON) as unknown
     } catch {
       parsed = null
     }
     builtIn = normalizeCatalog(parsed, 'built-in')
-  }
-  return builtIn
+    return builtIn
+  })
+  return builtInLoading
 }
 
 // ---------- 本地缓存（IndexedDB） ----------
@@ -301,7 +308,7 @@ export const loadCatalog = async (): Promise<ProviderCatalog> => {
     return current
   }
   const cached = await readCache()
-  current = cached ?? builtInCatalog()
+  current = cached ?? (await loadBuiltInCatalog())
   return current
 }
 
@@ -323,4 +330,64 @@ export const refreshCatalog = async (signal?: AbortSignal): Promise<ProviderCata
   current = catalog
   await writeCache(catalog)
   return catalog
+}
+
+export type CatalogModelLimits = { contextWindow?: number; maxOutputTokens?: number }
+
+const hostOf = (url: string): string => {
+  try {
+    return new URL(url).hostname.toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+const limitsCache = new Map<string, CatalogModelLimits | null>()
+
+/**
+ * 旧配置没有保存模型上限时，从 models.dev 目录按接口主机 + 模型 ID 补回上下文/输出上限。
+ * 优先同主机的服务商（如 opencode.ai / api.longcat.chat），没有再退回同名模型。
+ * 任何失败返回 null，不影响对话。
+ */
+export const lookupModelLimits = async (
+  endpoint: string,
+  apiModelId: string
+): Promise<CatalogModelLimits | null> => {
+  const id = apiModelId.trim().toLowerCase()
+  if (!id) {
+    return null
+  }
+  const host = hostOf(endpoint)
+  const key = `${host}|${id}`
+  if (limitsCache.has(key)) {
+    return limitsCache.get(key) ?? null
+  }
+  try {
+    const catalog = await loadCatalog()
+    const sameHost = host ? catalog.providers.filter((item) => hostOf(item.api) === host) : []
+    const ordered = [...sameHost, ...catalog.providers.filter((item) => !sameHost.includes(item))]
+    // 有些网关模型名带前缀（deepseek/deepseek-v4.1-flash），目录里是裸 ID；两种都比对
+    const candidates = new Set([id, id.split('/').filter(Boolean).pop() ?? id])
+    for (const provider of ordered) {
+      const model = provider.models.find((item) => candidates.has(item.id.toLowerCase()))
+      if (!model) {
+        continue
+      }
+      const contextWindow = model.context > 0 ? model.context : undefined
+      const maxOutputTokens = model.output && model.output > 0 ? model.output : undefined
+      if (!contextWindow && !maxOutputTokens) {
+        continue
+      }
+      const limits: CatalogModelLimits = {
+        ...(contextWindow ? { contextWindow } : {}),
+        ...(maxOutputTokens ? { maxOutputTokens } : {}),
+      }
+      limitsCache.set(key, limits)
+      return limits
+    }
+  } catch {
+    // 目录加载失败按未知上限处理
+  }
+  // 没找到不写入缓存：用户之后联网刷新目录或重新添加服务商后还能再查
+  return null
 }

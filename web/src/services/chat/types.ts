@@ -95,6 +95,22 @@ export type ExternalSearchState = {
   error?: string
 }
 
+/** 单条回答的任务耗时与用量统计（回答结束后显示在消息底部） */
+export type ReplyMetrics = {
+  /** 本轮任务开始（发送/重新生成/续写开始）时间 */
+  startedAt: number
+  /** 首次收到模型输出的时间 */
+  firstTokenAt?: number
+  /** 本轮任务结束时间 */
+  finishedAt?: number
+  /** 本轮累计输入（含缓存）+ 输出 tokens；多轮工具/自动续写会累加 */
+  totalTokens?: number
+  /** 本轮累计输出 tokens（用于估算生成速度） */
+  outputTokens?: number
+  /** tokens 为按字符数估算（服务商未报告用量） */
+  estimated?: boolean
+}
+
 export type AssistantMessage = MessageBranch & {
   id: string
   role: 'assistant'
@@ -128,6 +144,10 @@ export type AssistantMessage = MessageBranch & {
   blocks: ReplyBlock[]
   stopReason?: StopReason
   stopDetails?: StopDetails
+  /** 流在没有结束标记时断开：保留已收到的内容，但回答可能不完整 */
+  incomplete?: boolean
+  /** 本轮任务耗时与 token 统计；旧消息可能没有 */
+  metrics?: ReplyMetrics
   /** 最近一次请求的用量，续写后更新 */
   usage?: MessageUsage
   error?: {

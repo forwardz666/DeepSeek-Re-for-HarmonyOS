@@ -63,6 +63,21 @@ export const readUsageRecords = async (): Promise<UsageRecord[]> => {
   }
 }
 
+/** 通过 `at` 索引只读取指定时间之后的记录（按时间升序） */
+export const readUsageRecordsSince = async (since: number): Promise<UsageRecord[]> => {
+  try {
+    const db = await openUsageDb()
+    const list = (await db.getAllFromIndex(
+      STORE,
+      'at',
+      IDBKeyRange.lowerBound(since)
+    )) as UsageRecord[]
+    return [...list].sort((a, b) => a.at - b.at)
+  } catch {
+    return []
+  }
+}
+
 export const clearUsageRecords = async (): Promise<void> => {
   try {
     const db = await openUsageDb()

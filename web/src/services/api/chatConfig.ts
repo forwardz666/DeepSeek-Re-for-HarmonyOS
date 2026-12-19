@@ -2,6 +2,15 @@ export const DEFAULT_CHAT_MODEL = 'deepseek-flash'
 export const DEEPSEEK_PROVIDER_ID = 'deepseek'
 export const EXTERNAL_PROVIDER_ID = 'external'
 
+/** DeepSeek 服务端联网工具与自动标题目前仅支持 Flash，Pro 及映射到 Pro 的别名不支持。 */
+export const supportsDeepSeekExtensions = (model: string): boolean => {
+  const normalized = model.trim().toLowerCase()
+  if (!normalized) {
+    return true
+  }
+  return !/^deepseek-.*-pro(?:$|-)/.test(normalized) && !normalized.startsWith('claude-opus')
+}
+
 export const CHAT_API_FORMATS = {
   messages: 'Anthropic Messages',
   chat: 'OpenAI Chat Completions',
@@ -61,6 +70,10 @@ export type ChatModelConfig = {
   displayName: string
   enabled: boolean
   capabilities: ChatModelCapabilities
+  /** models.dev 目录给出的上下文窗口（tokens）；手动添加或旧数据可能没有 */
+  contextWindow?: number
+  /** 模型最大输出 tokens（含思考与正文）；手动添加或旧数据可能没有 */
+  maxOutputTokens?: number
 }
 
 /** DeepSeek 模型只持久化启用状态；模型与能力由 App 版本内置。 */
@@ -96,6 +109,10 @@ export type ResolvedChatTarget = {
   apiModelId: string
   apiConfig: ChatConfig
   capabilities: ChatModelCapabilities
+  /** 外部模型在目录里的上下文窗口；DeepSeek 官方或未知模型不填，使用内置默认值 */
+  contextWindow?: number
+  /** 外部模型在目录里的最大输出 tokens；DeepSeek 官方或未知模型不填，使用内置默认值 */
+  maxOutputTokens?: number
   /** 当前目标是否支持联网搜索工具。 */
   supportsSearch: boolean
   ready: boolean
@@ -324,6 +341,9 @@ const normalizeExternalProvider = (value: unknown): ChatProviderConfig | null =>
   }
 }
 
+const positiveTokenCount = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined
+
 const normalizeExternalModel = (
   value: unknown,
   providerIds: Set<string>
@@ -341,6 +361,8 @@ const normalizeExternalModel = (
   ) {
     return null
   }
+  const contextWindow = positiveTokenCount(input.contextWindow)
+  const maxOutputTokens = positiveTokenCount(input.maxOutputTokens)
   return {
     id: input.id.trim(),
     providerId: input.providerId,
@@ -351,6 +373,8 @@ const normalizeExternalModel = (
       thinking: input.capabilities?.thinking === true,
       vision: input.capabilities?.vision === true,
     },
+    ...(contextWindow ? { contextWindow } : {}),
+    ...(maxOutputTokens ? { maxOutputTokens } : {}),
   }
 }
 
@@ -611,6 +635,8 @@ export const resolveChatTarget = (
     apiModelId: model.apiModelId,
     apiConfig,
     capabilities: model.capabilities,
+    ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+    ...(model.maxOutputTokens ? { maxOutputTokens: model.maxOutputTokens } : {}),
     supportsSearch:
       (provider.toolProtocol === 'openai-responses' && provider.format === 'responses') ||
       (provider.toolProtocol === 'openai-chat' && provider.format === 'chat') ||

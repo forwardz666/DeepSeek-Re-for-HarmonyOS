@@ -15,6 +15,7 @@ export const ScrollingText = ({
 }) => {
   const clipRef = useRef<HTMLSpanElement>(null)
   const innerRef = useRef<HTMLSpanElement>(null)
+  const frameRef = useRef(0)
   const [overflow, setOverflow] = useState(0)
 
   useLayoutEffect(() => {
@@ -27,14 +28,28 @@ export const ScrollingText = ({
       const hidden = Math.max(0, Math.ceil(inner.scrollWidth - clip.clientWidth))
       setOverflow((previous) => (previous === hidden ? previous : hidden))
     }
+    // 窗口拖动 / 旋屏时 resize 很密，合并到每帧最多量一次，避免反复读写布局
+    const schedule = () => {
+      if (frameRef.current !== 0) {
+        return
+      }
+      frameRef.current = window.requestAnimationFrame(() => {
+        frameRef.current = 0
+        measure()
+      })
+    }
     measure()
-    const observer = new ResizeObserver(measure)
+    const observer = new ResizeObserver(schedule)
     observer.observe(clip)
     observer.observe(inner)
-    window.addEventListener('resize', measure)
+    window.addEventListener('resize', schedule)
     return () => {
       observer.disconnect()
-      window.removeEventListener('resize', measure)
+      window.removeEventListener('resize', schedule)
+      if (frameRef.current !== 0) {
+        window.cancelAnimationFrame(frameRef.current)
+        frameRef.current = 0
+      }
     }
   }, [children])
 

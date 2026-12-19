@@ -4,13 +4,13 @@
 
 DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复刻 DeepSeek 官方手机端交互与视觉体验的客户端
 
-[![Release](https://img.shields.io/github/v/release/forwardz666/deepseek-app-replica-ohos?style=flat-square&color=2563eb&label=Release)](https://github.com/forwardz666/deepseek-app-replica-ohos/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-HarmonyOS%20%2F%20OpenHarmony-0b57d4?style=flat-square)](https://github.com/forwardz666/deepseek-app-replica-ohos)
+[![Release](https://img.shields.io/github/v/release/forwardz666/DeepSeek-Re-for-HarmonyOS?style=flat-square&color=2563eb&label=Release)](https://github.com/forwardz666/DeepSeek-Re-for-HarmonyOS/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-HarmonyOS%20%2F%20OpenHarmony-0b57d4?style=flat-square)](https://github.com/forwardz666/DeepSeek-Re-for-HarmonyOS)
 [![License](https://img.shields.io/badge/License-GPL%20v3-blue?style=flat-square)](LICENSE)
 
 <br />
 
-[**📥 前往 Releases 下载 HAP 安装包**](https://github.com/forwardz666/deepseek-app-replica-ohos/releases/latest) · [**反馈问题**](https://github.com/forwardz666/deepseek-app-replica-ohos/issues)
+[**📥 前往 Releases 下载 HAP 安装包**](https://github.com/forwardz666/DeepSeek-Re-for-HarmonyOS/releases/latest) · [**反馈问题**](https://github.com/forwardz666/DeepSeek-Re-for-HarmonyOS/issues)
 
 </div>
 
@@ -46,23 +46,21 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 
 ## 更新记录
 
-### v1.0.75
+### v1.0.79
 
-- **设置界面重新整理**：设置首页改成「账户」「模型与用量」「显示与语音」「数据」「关于」五组，界面统一成一套样式；标题和标签完整显示，右侧取值太长会滚动显示。
-- **服务商与模型改版**：服务商单独一页设置，详情页也能直接保存；长按列表里的服务商即可删除（会先确认）。
-- **添加服务商更方便**：可以从内置的服务商列表里选（自动带出接口地址和模型，列表可刷新）、粘贴 api.json 地址，或手动填写。
-- **用量统计重做**：第三方 API 的用量也会统计（服务商没回报用量的按字数估算并标注）；按模型会带上服务商名，趋势图按模型分色，删掉的服务商或模型会标「已删除」；不再显示估算费用。
-- **侧边栏历史列表换用可拖动的滚动条**：更方便拖着快速滑动。
+- **回答结束显示任务统计**：每条回答底部新增一行：累计 tokens、TTFT 首 token 延迟、生成速度（t/s）、总耗时，以及「以上内容均由 AI 生成，仅供参考」。
+- **第三方接口断流自动续写**：OpenCode Go / LongCat 等长思考流被网络或网关中断时，会保留已输出内容并自动接着写（最多 2 次），不再弹出一大段 JSON 报错；仍失败可点「继续生成」。
+- **网络错误提示更清楚**：第三方接口连接中断改为显示「网络异常 / 回答可能不完整」，不会再出现原始错误代码串。
 
 更早版本的更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 下载与安装
 
-请前往 [GitHub Releases](https://github.com/forwardz666/deepseek-app-replica-ohos/releases) 页面获取最新发布的 HAP 文件。由于应用采用侧载方式分发（未上架应用市场），安装需要以下任一方式：
+请前往 [GitHub Releases](https://github.com/forwardz666/DeepSeek-Re-for-HarmonyOS/releases) 页面获取最新发布的 HAP 文件。由于应用采用侧载方式分发（未上架应用市场），安装需要以下任一方式：
 
 - **开发者模式 + hdc 安装（推荐）**：在设备的「设置 → 关于」中连点版本号开启开发者模式，随后：
   ```bash
-  hdc install dsreplica-1.0.75-unsigned.hap
+  hdc install dsreplica-1.0.79-unsigned.hap
   ```
 - **DevEco Studio 签名后安装**：使用 DevEco Studio 的「Build → Build App(s)/Hap(s)」或在工程中配置你自己的 `signingConfigs` 签名后安装。仓库内的 `build-profile.json5` 出于安全考虑未附带任何签名材料。
 
@@ -106,8 +104,8 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 
 ```bash
 # 1. 克隆代码
-git clone https://github.com/forwardz666/deepseek-app-replica-ohos.git
-cd deepseek-app-replica-ohos
+git clone https://github.com/forwardz666/DeepSeek-Re-for-HarmonyOS.git
+cd DeepSeek-Re-for-HarmonyOS
 
 # 2. 构建 Web 层（仅在改动前端时需要；产物替换到 resfile/web/）
 cd web

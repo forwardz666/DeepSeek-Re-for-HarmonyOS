@@ -79,6 +79,8 @@ const fromCatalogModel = (model: CatalogModel) => ({
   enabled: true,
   supportsThinking: model.reasoning,
   vision: model.vision,
+  ...(model.context > 0 ? { contextWindow: model.context } : {}),
+  ...(model.output && model.output > 0 ? { maxOutputTokens: model.output } : {}),
 })
 
 /** 添加服务商：选服务商（内置目录 / api.json / 手动）→ 配置 → 勾选模型 */
@@ -168,6 +170,7 @@ export const AddProviderDialog = ({
       id: model.id,
       name: model.name,
       context: model.context ?? 0,
+      ...(model.output ? { output: model.output } : {}),
       reasoning: model.reasoning,
       tools: model.tools,
       vision: model.vision,

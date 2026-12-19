@@ -11,3 +11,18 @@ oh_modules/
 
 # 本机 SDK 路径，由 DevEco/hvigor 生成，不应入库
 local.properties
+
+# Web 层依赖、构建产物与校验临时文件
+web/node_modules/
+web/dist/
+web/.rspack/
+web/.verify-bundle.js
+
+# 本地打出的安装包与签名材料
+*.hap
+*.hsp
+*.app
+*.p12
+*.p7b
+*.cer
+*.csr

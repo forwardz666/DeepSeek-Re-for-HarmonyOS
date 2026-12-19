@@ -298,5 +298,7 @@
 
 .clearRow {
   display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
   margin: 18px 16px 0;
 }

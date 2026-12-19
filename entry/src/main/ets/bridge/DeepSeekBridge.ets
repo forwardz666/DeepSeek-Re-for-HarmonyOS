@@ -1,5 +1,7 @@
 import { webview } from '@kit.ArkWeb'
-import { bundleManager, common } from '@kit.AbilityKit'
+import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit'
+import { BusinessError } from '@kit.BasicServicesKit'
+import { fileIo as fs } from '@kit.CoreFileKit'
 import { UIContext } from '@kit.ArkUI'
 import { BridgeHost, ChatTargetMenuUiHandler, GallerySaveUiHandler } from '../services/BridgeHost'
 import { ChatProxyService } from '../services/ChatProxyService'
@@ -126,6 +128,54 @@ export class DeepSeekBridge extends BridgeHost {
 
   writeAccountProfile(value: string | null): boolean {
     return this.storage.writeAccountProfile(value)
+  }
+
+  // ===== 历史镜像（ArkWeb 的 IndexedDB 被系统清理时的本机兜底） =====
+
+  /** 固定放在应用沙箱 filesDir 下，卸载应用时随沙箱一起清理。 */
+  private historyMirrorPath(): string {
+    return `${this.context.filesDir}/history-mirror.json`
+  }
+
+  /** 覆盖写入全部会话的镜像 JSON；失败返回 false，不把异常抛回 Web。 */
+  writeHistoryMirror(data: string): boolean {
+    try {
+      const file = fs.openSync(this.historyMirrorPath(),
+        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC)
+      try {
+        const written = fs.writeSync(file.fd, data)
+        return data.length === 0 || written > 0
+      } finally {
+        try {
+          fs.closeSync(file.fd)
+        } catch (err) {
+          console.warn(`close history mirror failed: ${JSON.stringify(err)}`)
+        }
+      }
+    } catch (err) {
+      console.error(`writeHistoryMirror failed: ${JSON.stringify(err)}`)
+      return false
+    }
+  }
+
+  /** 读取历史镜像；文件不存在或读取失败返回 null。 */
+  readHistoryMirror(): string | null {
+    const path = this.historyMirrorPath()
+    try {
+      if (!fs.accessSync(path)) {
+        return null
+      }
+    } catch (err) {
+      // 文件不存在属于正常情况（首次启动或从未写过镜像）
+      return null
+    }
+    try {
+      const text = fs.readTextSync(path)
+      return text.length > 0 ? text : null
+    } catch (err) {
+      console.error(`readHistoryMirror failed: ${JSON.stringify(err)}`)
+      return null
+    }
   }
 
   // ===== 自定义接口 SSE 转发（原生流式请求，避开 WebView CORS） =====
@@ -328,6 +378,27 @@ export class DeepSeekBridge extends BridgeHost {
     }
   }
 
+  /**
+   * 「应用权限」入口：重新弹出本应用需要的运行时权限申请（麦克风、下载目录）。
+   * 之前是空实现，设置里点了没反应。
+   */
   openAppPermissions(): void {
+    try {
+      const perms: Array<Permissions> = [
+        'ohos.permission.MICROPHONE',
+        'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY'
+      ]
+      abilityAccessCtrl
+        .createAtManager()
+        .requestPermissionsFromUser(this.context, perms)
+        .then((result) => {
+          console.info(`[DS] permission authResults: ${result.authResults.join(',')}`)
+        })
+        .catch((err: BusinessError) => {
+          console.warn(`[DS] permission request failed: ${JSON.stringify(err)}`)
+        })
+    } catch (err) {
+      console.warn(`[DS] openAppPermissions failed: ${JSON.stringify(err)}`)
+    }
   }
 }

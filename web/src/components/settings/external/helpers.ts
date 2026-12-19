@@ -23,6 +23,8 @@ export const modelToEditable = (model: ChatModelConfig): EditableModel => ({
   enabled: model.enabled,
   supportsThinking: model.capabilities.thinking,
   vision: model.capabilities.vision,
+  ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
+  ...(model.maxOutputTokens ? { maxOutputTokens: model.maxOutputTokens } : {}),
 })
 
 export const providerToEditable = (

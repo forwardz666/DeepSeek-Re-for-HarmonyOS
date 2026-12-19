@@ -24,6 +24,10 @@ type AndroidBridge = {
   writeApiKey: (value: string | null) => boolean
   readChatConfig: () => string | null
   writeChatConfig: (value: string | null) => boolean
+  /** 本机历史镜像：写入全部会话的 JSON 文本；鸿蒙版专用，Android 版没有该方法 */
+  writeHistoryMirror?: (data: string) => boolean
+  /** 读取本机历史镜像 JSON；文件不存在或读取失败为 null */
+  readHistoryMirror?: () => string | null
   beginChatRequest: (
     endpoint: string,
     format: string,
@@ -95,6 +99,34 @@ type AndroidBridge = {
 }
 
 export const android = (window as Window & { DeepSeekAndroid?: AndroidBridge }).DeepSeekAndroid
+
+/** 写入本机历史镜像。没有原生桥或写入失败返回 false，不抛异常。 */
+export const writeHistoryMirror = (data: string): boolean => {
+  const device = android
+  if (!device?.writeHistoryMirror) {
+    return false
+  }
+  try {
+    return device.writeHistoryMirror(data) === true
+  } catch {
+    // 镜像只是兜底，失败不影响正常对话
+    return false
+  }
+}
+
+/** 读取本机历史镜像 JSON。没有原生桥、文件不存在或读取失败返回 null。 */
+export const readHistoryMirror = (): string | null => {
+  const device = android
+  if (!device?.readHistoryMirror) {
+    return null
+  }
+  try {
+    const data = device.readHistoryMirror()
+    return typeof data === 'string' && data.length > 0 ? data : null
+  } catch {
+    return null
+  }
+}
 
 const writeAndroidBlob = async (
   blob: Blob,

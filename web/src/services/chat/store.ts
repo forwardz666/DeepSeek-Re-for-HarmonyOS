@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { showToast } from '../../components/base/toastState.js'
 import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
 import { createId } from '../../utils/id.js'
 import {
@@ -8,6 +9,7 @@ import {
   isDeepSeekProvider,
   resolveChatTarget,
   resolveMessageTarget,
+  supportsDeepSeekExtensions,
   type ChatTarget,
   type ResolvedChatTarget,
 } from '../api/chatConfig.js'
@@ -24,6 +26,7 @@ import type {
 import {
   extractFileIds,
   getFileErrorCode,
+  getMaxTokensErrorInfo,
   getRejectedImagePosition,
   isContextOverflow,
   isRetryableApiError,
@@ -46,15 +49,25 @@ import {
   useSettings,
 } from '../settings.js'
 import { recordChatRequestUsage } from '../usage/usageRecorder.js'
-import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
+import { lookupModelLimits } from '../providers/catalog.js'
+import {
+  activateBranch,
+  appendBranch,
+  getVisibleMessages,
+  normalizeSession,
+  selectVersion,
+} from './branches.js'
 import type { ImportArchiveResult } from './history/importArchive.js'
 import {
   contextBudget,
+  estimateBranchScale,
   estimatePrefixTokens,
   estimateQuestionTokens,
   estimateTextTokens,
   prepareHistoryContext,
+  resolveMaxOutputTokens,
   saveContextCheckpoint,
+  WINDOW_TOKENS,
   type HistoryContext,
 } from './context.js'
 import {
@@ -74,13 +87,20 @@ import {
 } from './drafts.js'
 import { createLatestReminder } from './latestReminder.js'
 import {
+  clearHistoryMirror,
+  restoreHistoryMirrorIfNeeded,
+  scheduleHistoryMirrorSave,
+} from './mirror.js'
+import {
   applyEvent,
+  canContinueExternalReply,
   canContinueReply,
   getContextRounds,
   getReplyText,
   settleReply,
   toRequestMessages,
 } from './reply.js'
+import { generateSessionTitle } from './sessionTitle.js'
 import {
   toSessionSummary,
   type AssistantMessage,
@@ -94,8 +114,42 @@ import {
 
 /** DeepSeek Flash 和 Pro 的官方最大输出预算（384K，含思考）。 */
 const MAX_OUTPUT_TOKENS = 393_216
-const CUSTOM_OUTPUT_TOKENS = 4_096
+/** 长上下文下的最小输出保底（5% 窗口），与 5% 安全缓冲配合对齐 90% 触发线。 */
+const MIN_OUTPUT_RESERVE = 52_428
+const PROMPT_OVERHEAD_TOKENS = 256
+/**
+ * 第三方模型没有目录上限信息时的默认输出预算（含思考与正文）。
+ * 旧版写死 4096：思考很容易把它耗尽（finish_reason=length），表现为思考很久后没有正文，
+ * 或正文写到一半就断掉。有 models.dev 目录信息时以目录的 output 为准。
+ */
+const CUSTOM_OUTPUT_TOKENS = 32_768
 const CUSTOM_CONTEXT_WINDOW = 128 * 1024
+/** 第三方网关报「max_tokens 超限」时最多降额重试的次数 */
+const MAX_TOKENS_RETRIES = 4
+/** 第三方接口中途断流/被截断后最多自动续写的次数 */
+const MAX_AUTO_CONTINUATIONS = 2
+/** 第三方接口请求未发出内容时的网络失败自动重试次数 */
+const MAX_NETWORK_RETRIES = 2
+
+/** 续写时附加的指令：让模型从截断处接着写，不重复已输出内容 */
+const continuationPrompt = () =>
+  useSettings.getState().locale === 'zh-CN'
+    ? '上一条回答因连接中断没有写完。请紧接着已输出的最后一句继续写下去，不要重复已经写过的内容，也不要重新开头或解释原因。'
+    : 'Your previous answer was interrupted before it finished. Continue exactly where it stopped, without repeating what was already written, restarting, or explaining why.'
+
+/** 服务端拒绝当前 max_tokens 时，算下一个更小的预算；无法再降返回 null */
+const nextMaxTokensBudget = (current: number, limit?: number): number | null => {
+  if (limit !== undefined && limit > 0 && limit < current) {
+    return Math.max(256, limit)
+  }
+  if (current <= 1_024) {
+    return null
+  }
+  // 文案里没有具体上限时逐级减半：先降到常见的 64K，再 32K / 16K / 8K…
+  const halved = Math.floor(current / 2)
+  const next = Math.max(1_024, Math.min(halved, 65_536))
+  return next < current ? next : null
+}
 
 /** 所有生成请求统一携带的助手身份说明 */
 const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
@@ -104,8 +158,8 @@ const SIMPLE_ARITHMETIC =
   /^\s*\d+(?:\.\d+)?(?:\s*[+\-*/×÷]\s*\d+(?:\.\d+)?)+(?:\s*(?:=|等于|\?|？))?\s*$/
 /** 保留最近打开的详情；当前会话、生成中及尚未成功保存的会话不淘汰。 */
 const SESSION_CACHE_LIMIT = 5
-/** 首次请求开启高级内容审核。 */
-const SAFETY_CHECK = { level: 'high' } as const
+/** 首次请求开启低级内容审核。 */
+const SAFETY_CHECK = { level: 'low' } as const
 /** 同一轮请求因 file_id 失效而重发的最多次数（不含首次请求） */
 const FILE_RETRY_LIMIT = 2
 /** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
@@ -127,6 +181,32 @@ const serverTools = (search: boolean) => {
 
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
 const titleRequests = new Set<AbortController>()
+/** 非原生标题通道（如 Pro 模型或扩展降级）发起的异步标题生成任务。 */
+const sessionTitleTasks = new Map<string, AbortController>()
+/**
+ * 本次运行已确认不支持服务端扩展的官方模型：请求被服务端按「扩展不可用」拒绝后记住，
+ * 后续轮次与后续会话都不再发送工具、内容审核与原生标题。
+ * 默认 Flash 不记入：长输入触发的降级（user input too long）不代表模型不支持扩展。
+ */
+const extensionlessModels = new Set<string>()
+
+const cancelTitleTask = (id?: string) => {
+  if (id !== undefined) {
+    sessionTitleTasks.get(id)?.abort()
+    sessionTitleTasks.delete(id)
+    return
+  }
+  for (const controller of sessionTitleTasks.values()) {
+    controller.abort()
+  }
+  sessionTitleTasks.clear()
+}
+
+export type PendingMessageJump = {
+  sessionId: string
+  messageId: string
+  nonce: number
+}
 
 type ChatState = {
   ready: boolean
@@ -140,6 +220,8 @@ type ChatState = {
   sessionSaveErrors: Record<string, boolean>
   /** null 表示新对话（欢迎页） */
   activeId: string | null
+  /** 搜索点击某条消息后待消费的定位目标；进入对应会话并完成滚动定位后清除 */
+  pendingJump: PendingMessageJump | null
   /** 正在生成回复的会话 */
   streaming: Record<string, AbortController>
 }
@@ -153,6 +235,7 @@ export const useChatStore = create<ChatState>(() => ({
   sessionLoadErrors: {},
   sessionSaveErrors: {},
   activeId: null,
+  pendingJump: null,
   streaming: {},
 }))
 
@@ -184,6 +267,7 @@ const deletingSessions = new Set<string>()
 const deletionTasks = new Set<Promise<boolean>>()
 const streamFlushes = new Map<string, () => void>()
 let accessSequence = 0
+let jumpSequence = 0
 let historyEpoch = 0
 let initTask: Promise<void> | undefined
 const sessionLoads = new Map<string, { promise: Promise<void> }>()
@@ -257,6 +341,7 @@ const persist = (sessionId: string) => {
     if (deletingSessions.has(sessionId)) {
       return
     }
+    scheduleHistoryMirrorSave()
     const epoch = historyEpoch
     const files = pendingFiles.get(sessionId)
     void db
@@ -331,6 +416,10 @@ export const bindChatPersistence = () => {
 const createReply = (target: ResolvedChatTarget): AssistantMessage => {
   const { thinking, search, apiKey } = useSettings.getState()
   const external = target.providerKind === 'external'
+  const extensions =
+    !external &&
+    supportsDeepSeekExtensions(target.apiModelId) &&
+    !extensionlessModels.has(target.apiModelId)
   return {
     id: createId(),
     role: 'assistant',
@@ -343,7 +432,7 @@ const createReply = (target: ResolvedChatTarget): AssistantMessage => {
     modelName: target.modelName,
     thinking: external && !target.capabilities.thinking ? false : thinking,
     // 外部接口没有内置搜索；只有存在 DeepSeek Key 时才由 App 使用 DS Search API。
-    search: external ? Boolean(search && apiKey) : search,
+    search: external ? Boolean(search && apiKey) : search && extensions,
     // DeepSeek 官方固定走 Messages 协议，新外部接口不提供续写语义。
     prefix: !external,
     status: 'pending',
@@ -407,6 +496,15 @@ export const initChat = (): Promise<void> => {
   set({ initError: false })
   initTask = (async () => {
     try {
+      // ArkWeb 的 IndexedDB 可能被系统清理：本地没有任何会话时先从原生镜像恢复。
+      const restored = await restoreHistoryMirrorIfNeeded()
+      if (epoch === historyEpoch && restored > 0) {
+        showToast(
+          useSettings.getState().locale.startsWith('zh')
+            ? '已从本机备份恢复历史对话'
+            : 'Restored history from local backup'
+        )
+      }
       const summaries = await db.loadSessionSummaries()
       if (epoch === historyEpoch) {
         set({ ready: true, sessions: sortSessions(summaries) })
@@ -453,7 +551,12 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
       }
       const settled = settleInterrupted(normalizeSession(stored))
       // 读取期间可能已在列表重命名，保留最新元数据，不能让旧读取覆盖它。
-      const session = sameSummary(settled, summary) ? settled : { ...settled, ...summary }
+      const synced = sameSummary(settled, summary) ? settled : { ...settled, ...summary }
+      const pendingJump = get().pendingJump
+      const session =
+        pendingJump?.sessionId === id && !getStreamController(id)
+          ? activateBranch(synced, pendingJump.messageId)
+          : synced
       touchSession(id)
       set((state) => ({ sessionCache: { ...state.sessionCache, [id]: session } }))
       if (session !== stored) {
@@ -534,6 +637,7 @@ export const replaceHistory = async (
     for (const controller of Object.values(get().streaming)) {
       controller.abort()
     }
+    cancelTitleTask()
     // 已开始的单条删除先同步到内存，避免本次替换失败后列表残留已被删除的记录。
     await Promise.all(deletionTasks)
     historyEpoch += 1
@@ -555,7 +659,13 @@ export const replaceHistory = async (
       sessionLoadErrors: {},
       sessionSaveErrors: {},
       activeId: null,
+      pendingJump: null,
     })
+    if (summaries.length === 0) {
+      clearHistoryMirror()
+    } else {
+      scheduleHistoryMirrorSave()
+    }
     return summaries.length
   } catch (error) {
     await staging?.discard().catch(db.reportStorageError('clear unfinished history replacement'))
@@ -597,6 +707,7 @@ export const mergeHistory = async (
     for (const controller of Object.values(get().streaming)) {
       controller.abort()
     }
+    cancelTitleTask()
     await Promise.all(deletionTasks)
     historyEpoch += 1
     initTask = undefined
@@ -645,6 +756,11 @@ export const mergeHistory = async (
       ),
     })
     trimSessionCache()
+    if (result.summaries.length === 0) {
+      clearHistoryMirror()
+    } else {
+      scheduleHistoryMirrorSave()
+    }
     return { added: result.added, merged: result.merged, unchanged: result.unchanged }
   } catch (error) {
     await staging?.discard().catch(db.reportStorageError('clear unfinished history merge'))
@@ -667,7 +783,7 @@ export const mergeHistory = async (
 export const newChat = () => {
   if (!get().importingHistory) {
     setDraftTarget(null)
-    set({ activeId: null })
+    set({ activeId: null, pendingJump: null })
     trimSessionCache()
   }
 }
@@ -675,10 +791,48 @@ export const newChat = () => {
 export const selectSession = (id: string) => {
   if (!get().importingHistory && get().sessions.some((session) => session.id === id)) {
     touchSession(id)
-    set({ activeId: id })
+    set({ activeId: id, pendingJump: null })
     void ensureSessionLoaded(id)
     trimSessionCache()
   }
+}
+
+/** 从搜索结果跳转到指定会话的指定消息：若目标消息在非当前分支，自动激活通往该消息的分支路径。 */
+export const selectSessionMessage = (sessionId: string, messageId: string) => {
+  if (
+    get().importingHistory ||
+    deletingSessions.has(sessionId) ||
+    !get().sessions.some((session) => session.id === sessionId)
+  ) {
+    return
+  }
+  touchSession(sessionId)
+  const nonce = ++jumpSequence
+  const cached = getSession(sessionId)
+  if (cached && !getStreamController(sessionId)) {
+    const activated = activateBranch(cached, messageId)
+    if (activated !== cached) {
+      set((state) => ({
+        activeId: sessionId,
+        pendingJump: { sessionId, messageId, nonce },
+        sessionCache: { ...state.sessionCache, [sessionId]: activated },
+      }))
+      persist(sessionId)
+      trimSessionCache()
+      return
+    }
+  }
+  set({ activeId: sessionId, pendingJump: { sessionId, messageId, nonce } })
+  void ensureSessionLoaded(sessionId)
+  trimSessionCache()
+}
+
+export const clearPendingJump = (nonce?: number) => {
+  set((state) =>
+    state.pendingJump && (nonce === undefined || state.pendingJump.nonce === nonce)
+      ? { pendingJump: null }
+      : state
+  )
 }
 
 /** 供 UI 读取当前会话目标；老会话缺省 providerId 时保持 DeepSeek。 */
@@ -722,6 +876,7 @@ export const renameSession = (id: string, title: string) => {
   if (controller) {
     titleRequests.delete(controller)
   }
+  cancelTitleTask(id)
   if (getSession(id)) {
     updateSession(id, (session) => ({ ...session, title }))
     persist(id)
@@ -731,7 +886,10 @@ export const renameSession = (id: string, title: string) => {
         session.id === id ? { ...session, title } : session
       ),
     }))
-    void db.renameSession(id, title).catch(db.reportStorageError('rename session'))
+    void db
+      .renameSession(id, title)
+      .then(scheduleHistoryMirrorSave)
+      .catch(db.reportStorageError('rename session'))
   }
 }
 
@@ -753,6 +911,7 @@ const removeSessionData = async (id: string): Promise<boolean> => {
   deletingSessions.add(id)
   try {
     getStreamController(id)?.abort()
+    cancelTitleTask(id)
     // 等本会话的流收尾，避免删除之后又被收尾保存写回来。
     await waitForIdle(id)
     if (epoch !== historyEpoch) {
@@ -782,7 +941,13 @@ const removeSessionData = async (id: string): Promise<boolean> => {
         Object.entries(state.sessionSaveErrors).filter(([key]) => key !== id)
       ),
       activeId: state.activeId === id ? null : state.activeId,
+      pendingJump: state.pendingJump?.sessionId === id ? null : state.pendingJump,
     }))
+    if (get().sessions.length === 0) {
+      clearHistoryMirror()
+    } else {
+      scheduleHistoryMirrorSave()
+    }
     return true
   } catch (error) {
     db.reportStorageError('delete session')(error)
@@ -984,30 +1149,38 @@ export const continueReply = (sessionId: string, messageId: string) => {
     return
   }
   const session = getSession(sessionId)
-  if (!session || getStreamController(sessionId) || !isDeepSeekProvider(session.providerId)) {
+  if (!session || getStreamController(sessionId)) {
     return
   }
   const path = getVisibleMessages(session)
   const question = path.at(-2)
   const previous = path.at(-1)
+  // 第三方接口：断流/达到输出上限后也能接着已有正文继续写（走「补一条继续指令」而非服务端 Prefix）
+  const external =
+    previous?.role === 'assistant' && previous.providerKind === 'external'
+      ? true
+      : !isDeepSeekProvider(session.providerId)
   if (
     question?.role !== 'user' ||
     previous?.role !== 'assistant' ||
     previous.id !== messageId ||
-    !canContinueReply(previous)
+    !(external ? canContinueExternalReply(previous) : canContinueReply(previous))
   ) {
     return
   }
   const { thinking, search } = useSettings.getState()
+  const model = previous.model ?? DEFAULT_CHAT_MODEL
+  const extensions = supportsDeepSeekExtensions(model) && !extensionlessModels.has(model)
   const reply: AssistantMessage = {
     ...previous,
     // 未记录请求配置的回复，续写时使用默认模型和当前开关。
-    model: previous.model ?? DEFAULT_CHAT_MODEL,
+    model,
     thinking: previous.thinking ?? thinking,
-    search: previous.search ?? search,
+    search: extensions && (previous.search ?? search),
     status: 'pending',
     stopReason: undefined,
     stopDetails: undefined,
+    incomplete: undefined,
     error: undefined,
   }
   updateReply(sessionId, reply)
@@ -1543,6 +1716,91 @@ const estimateRequestUsage = (
   }
 }
 
+/** 累加自动续写/重试前几轮已消耗的用量（每轮是独立请求） */
+const sumTaskUsage = (
+  base: MessageUsage | undefined,
+  next: MessageUsage | undefined
+): MessageUsage | undefined => {
+  if (!next) {
+    return base
+  }
+  if (!base) {
+    return { ...next }
+  }
+  const sum: MessageUsage = {
+    input_tokens: base.input_tokens + next.input_tokens,
+    cache_creation_input_tokens: base.cache_creation_input_tokens + next.cache_creation_input_tokens,
+    cache_read_input_tokens: base.cache_read_input_tokens + next.cache_read_input_tokens,
+    output_tokens: base.output_tokens + next.output_tokens,
+  }
+  const reasoning = (base.reasoning_tokens ?? 0) + (next.reasoning_tokens ?? 0)
+  if (reasoning > 0) {
+    sum.reasoning_tokens = reasoning
+  }
+  if (base.estimated || next.estimated) {
+    sum.estimated = true
+  }
+  return sum
+}
+
+/** 在主请求不走服务端原生标题通道时，异步调用官方 Flash 生成对话标题。 */
+const requestFlashTitle = (
+  sessionId: string,
+  apiKey: string,
+  question: UserMessage,
+  reply: AssistantMessage
+) => {
+  if (!apiKey) {
+    return
+  }
+  const epoch = historyEpoch
+  cancelTitleTask(sessionId)
+  const titleController = new AbortController()
+  sessionTitleTasks.set(sessionId, titleController)
+  void generateSessionTitle({
+    apiKey,
+    question,
+    replyText: getReplyText(reply),
+    signal: titleController.signal,
+  })
+    .then((title) => {
+      if (
+        !title ||
+        epoch !== historyEpoch ||
+        titleController.signal.aborted ||
+        get().importingHistory ||
+        deletingSessions.has(sessionId)
+      ) {
+        return
+      }
+      const cached = getSession(sessionId)
+      if (cached) {
+        if (!cached.title) {
+          updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
+          persist(sessionId)
+        }
+      } else if (get().sessions.some((session) => session.id === sessionId && !session.title)) {
+        set((state) => ({
+          sessions: state.sessions.map((session) =>
+            session.id === sessionId && !session.title ? { ...session, title } : session
+          ),
+        }))
+        void db
+          .renameSession(sessionId, title)
+          .then(scheduleHistoryMirrorSave)
+          .catch(db.reportStorageError('rename session'))
+      }
+    })
+    .catch(() => {
+      // 标题生成失败不影响已完成对话。
+    })
+    .finally(() => {
+      if (sessionTitleTasks.get(sessionId) === titleController) {
+        sessionTitleTasks.delete(sessionId)
+      }
+    })
+}
+
 /**
  * 请求并消费流：先补齐附件的 serverId，再发请求；流式增量按动画帧刷新内存，完成、失败或停止后落盘。
  * 补传失败时回复记为 upload 错误，可重试。
@@ -1592,6 +1850,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         model: apiConfig.model || DEFAULT_CHAT_MODEL,
         modelName: target.modelName,
       }
+  const taskStartedAt = Date.now()
+  let taskFirstTokenAt: number | undefined
+  // usage 记录本轮任务自己的最后一段请求用量；旧值在续写/重新生成时不能带进来
+  reply = { ...reply, usage: undefined, metrics: { startedAt: taskStartedAt } }
   let frame = 0
   const flush = () => {
     cancelAnimationFrame(frame)
@@ -1603,12 +1865,47 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   const signal = controller.signal
 
   const summarize = createContextSummarizer(apiKey, signal, apiConfig, sessionId)
-  const initialOutputTokens = custom ? CUSTOM_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS
-  const window = custom ? CUSTOM_CONTEXT_WINDOW : undefined
-  const budget = contextBudget(initialOutputTokens, window)
+  const requestModel = reply.model ?? DEFAULT_CHAT_MODEL
+  /** 官方 DeepSeek 的服务端扩展（服务端工具、内容审核、原生标题）只有受支持的模型能用。 */
+  let extensionsEnabled =
+    !custom && supportsDeepSeekExtensions(requestModel) && !extensionlessModels.has(requestModel)
+  let modelWindow = custom ? target.contextWindow : undefined
+  let modelOutput = custom ? target.maxOutputTokens : undefined
+  if (custom && (!modelWindow || !modelOutput)) {
+    // 升级前添加的外部服务商没有保存目录上限：按接口主机 + 模型名从 models.dev 补回，
+    // 避免 LongCat / OpenCode 等长思考模型仍按偏小的默认输出预算被截断。
+    const limits = await lookupModelLimits(apiConfig.endpoint, apiConfig.model)
+    modelWindow ??= limits?.contextWindow
+    modelOutput ??= limits?.maxOutputTokens
+  }
+  const initialOutputTokens = custom
+    ? Math.min(modelOutput ?? CUSTOM_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS)
+    : MAX_OUTPUT_TOKENS
+  const minOutputReserve = custom
+    ? Math.min(initialOutputTokens, MIN_OUTPUT_RESERVE)
+    : MIN_OUTPUT_RESERVE
+  const fallbackOutputTokens = custom
+    ? Math.min(initialOutputTokens, 8_192)
+    : initial.thinking
+      ? 32_768
+      : 8_192
+  const window = custom ? (modelWindow ?? CUSTOM_CONTEXT_WINDOW) : undefined
+  const windowLimit = window ?? WINDOW_TOKENS
+  const tokenScale = estimateBranchScale(
+    request.history,
+    requestModel,
+    getSession(sessionId)?.contextCheckpoints
+  )
+  const scaleEstimate = (tokens: number) =>
+    tokenScale === 1 ? tokens : Math.ceil(tokens * tokenScale)
+  const budget = contextBudget(minOutputReserve, window)
   let historyBudget = Math.max(
     0,
-    budget.input - estimateQuestionTokens(request.question) - estimatePrefixTokens(request.prefix)
+    budget.input -
+      scaleEstimate(
+        estimateQuestionTokens(request.question) + estimatePrefixTokens(request.prefix)
+      ) -
+      PROMPT_OVERHEAD_TOKENS
   )
   let historyRetries = 0
   let historySummaryRequests = 0
@@ -1617,6 +1914,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   let reduceInput = false
   let reducedInput: Awaited<ReturnType<typeof summarizeCurrentInput>> = null
   let invalidatedRetries = 0
+  let maxTokensRetries = 0
+  let autoContinueCount = 0
+  let continueMode = false
+  let networkRetries = 0
+  /** 自动续写前几轮已消耗的用量（最后一段的用量仍在 reply.usage 里） */
+  let priorUsage: MessageUsage | undefined
+  /** 最近一次实际发出的请求消息，用于在服务商未报用量时估算本轮 token */
+  let lastMessages: MessageParam[] = []
   try {
     let pdfPrompt = ''
     const pdfFilesForStatus = custom ? collectPdfFiles(request) : []
@@ -1777,12 +2082,15 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       let attempt = request
       let requestStartedAt = Date.now()
       let firstTokenAt: number | undefined
+      let estimatedInput = 0
+      let requestMaxOutput = maxOutputTokens
       try {
         context ??= await prepareHistoryContext({
           history: request.history,
           checkpoints: getSession(sessionId)?.contextCheckpoints,
           budget: historyBudget,
           recentBudget: budget.recent,
+          scale: tokenScale,
           summarize: (input) =>
             historySummaryRequests++ < HISTORY_SUMMARY_LIMIT
               ? summarize(input)
@@ -1831,9 +2139,12 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             0,
             Math.min(
               budget.recent,
-              contextBudget(maxOutputTokens, window).input -
-                estimateQuestionTokens(reducedInput.question) -
-                estimatePrefixTokens(reducedInput.prefix)
+              contextBudget(Math.min(minOutputReserve, maxOutputTokens), window).input -
+                scaleEstimate(
+                  estimateQuestionTokens(reducedInput.question) +
+                    estimatePrefixTokens(reducedInput.prefix)
+                ) -
+                PROMPT_OVERHEAD_TOKENS
             )
           )
           context = undefined
@@ -1848,35 +2159,87 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
+        const activeQuestion = reducedInput?.question ?? prepared.question
+        const activePrefix = reducedInput ? reducedInput.prefix : prepared.prefix
+        // 第三方接口：自动续写（平错失败后继续）和手动「继续生成」都走这里。
+        // 带上已有回答作为前缀，再补一条用户「接着写」指令，并关闭思考与搜索，
+        // 避免再次长时间思考或重新跑一轮搜索；新正文与上一段正文相邻，界面会自然拼在一起。
+        const externalContinue = custom && (continueMode || Boolean(activePrefix))
+        const rawPrefix = continueMode ? reply : activePrefix
+        const requestPrefix =
+          externalContinue && rawPrefix ? { ...rawPrefix, prefix: true } : activePrefix
+        const hasPrefixText = Boolean(requestPrefix && getReplyText(requestPrefix).trim())
         messages = toRequestMessages(
           prepared.history,
-          reducedInput?.question ?? prepared.question,
-          reducedInput ? reducedInput.prefix : prepared.prefix,
+          activeQuestion,
+          externalContinue && !hasPrefixText ? undefined : requestPrefix,
           initial.thinking ?? false,
           latestReminder,
-          inlineFiles
+          inlineFiles,
+          extensionsEnabled
         )
+        if (externalContinue && hasPrefixText) {
+          messages.push({ role: 'user', content: continuationPrompt() })
+        }
         includeContextSummary(messages, context.summary)
+        lastMessages = messages
+        // 外部接口转换后只回传正文，不计入思考块，估算输入时也只算文本块。
+        const prefixTokens = externalContinue
+          ? requestPrefix
+            ? estimatePrefixTokens({
+                ...requestPrefix,
+                blocks: requestPrefix.blocks.filter((block) => block.type === 'text'),
+              })
+            : 0
+          : estimatePrefixTokens(requestPrefix)
+        estimatedInput =
+          context.tokens +
+          scaleEstimate(estimateQuestionTokens(activeQuestion) + prefixTokens) +
+          PROMPT_OVERHEAD_TOKENS
+        requestMaxOutput = resolveMaxOutputTokens(
+          maxOutputTokens,
+          estimatedInput,
+          Math.min(minOutputReserve, maxOutputTokens),
+          window
+        )
+        const requestTitle = extensionsEnabled && titleRequests.has(controller)
         const body: CreateMessageRequest = {
-          model: reply.model ?? DEFAULT_CHAT_MODEL,
-          max_tokens: maxOutputTokens,
+          model: requestModel,
+          max_tokens: requestMaxOutput,
           system: custom ? pdfPrompt : SYSTEM_PROMPT,
           messages,
-          thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
-          search: initial.search ?? false,
-          safety_check: SAFETY_CHECK,
-          tools: serverTools(initial.search ?? false),
-          ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
+          thinking: {
+            type: externalContinue ? 'disabled' : initial.thinking ? 'enabled' : 'disabled',
+          },
+          search: externalContinue ? false : (initial.search ?? false),
+          ...(extensionsEnabled
+            ? {
+                safety_check: SAFETY_CHECK,
+                tools: serverTools(initial.search ?? false),
+                ...(requestTitle ? { title: { enabled: true } } : {}),
+              }
+            : {}),
         }
         requestStartedAt = Date.now()
         firstTokenAt = undefined
+        let extensionsFallback = false
         const events = streamChatMessage(
           apiConfig,
           apiKey,
           body,
           signal,
           custom ? executeClientTools : undefined,
-          sessionId
+          sessionId,
+          {
+            onExtensionsFallback: () => {
+              extensionsFallback = true
+              // 本轮已按基础模式重发成功；后续轮次与后续会话不再发送服务端扩展。
+              extensionsEnabled = false
+              if (requestModel !== DEFAULT_CHAT_MODEL) {
+                extensionlessModels.add(requestModel)
+              }
+            },
+          }
         )
         const blockIndexes = new Map<number, number>()
         for await (const event of events) {
@@ -1886,6 +2249,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             (event.type === 'content_block_start' || event.type === 'content_block_delta')
           ) {
             firstTokenAt = Date.now()
+            taskFirstTokenAt ??= firstTokenAt
           }
           if (
             event.type === 'message_delta' &&
@@ -1906,6 +2270,38 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             frame ||= requestAnimationFrame(flush)
           }
         }
+        // 第三方接口：流没有正常收尾（incomplete）或达到输出上限（max_tokens）时自动续写，
+        // 避免一次断流就把半截回答留给用户；最多续写两次，仍失败则保留提示和继续按钮。
+        // Responses 网关（如 LongCat）本来就可能不发收尾事件，不能仅凭缺收尾就续写，避免重复回答。
+        const streamTruncated =
+          reply.stopReason === 'max_tokens' ||
+          (reply.incomplete === true && apiConfig.format !== 'responses')
+        if (
+          custom &&
+          autoContinueCount < MAX_AUTO_CONTINUATIONS &&
+          reply.blocks.length > 0 &&
+          streamTruncated
+        ) {
+          autoContinueCount += 1
+          continueMode = true
+          priorUsage = sumTaskUsage(priorUsage, reply.usage)
+          reply = {
+            ...reply,
+            status: 'pending',
+            stopReason: undefined,
+            stopDetails: undefined,
+            incomplete: undefined,
+            error: undefined,
+            usage: undefined,
+          }
+          updateReply(sessionId, reply)
+          await waitForRetry(autoContinueCount - 1, controller.signal)
+          if (controller.signal.aborted) {
+            reply = settleReply(reply, 'stopped', Date.now())
+            break
+          }
+          continue
+        }
         reply = settleReply(reply, 'done', Date.now())
         // 记一次本机用量（全部服务商）：服务商报告了 usage 就用真实值，
         // 否则（多为第三方网关）按字符数估算并标记 estimated。
@@ -1918,17 +2314,23 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           firstTokenAt,
         })
         if (
-          (custom || apiConfig.format !== 'messages') &&
+          reply.stopReason !== 'refusal' &&
           titleRequests.has(controller) &&
           !get().importingHistory
         ) {
-          const title =
-            request.question.content.trim().split(/\r?\n/, 1)[0] || request.question.files[0]?.name
-          if (title) {
-            const preview = Array.from(title).slice(0, 64).join('')
-            updateSession(sessionId, (session) =>
-              session.title ? session : { ...session, title: preview }
-            )
+          if (custom || apiConfig.format !== 'messages') {
+            // 外部接口与非 Messages 协议没有原生标题通道，用提问首行兜底。
+            const title =
+              request.question.content.trim().split(/\r?\n/, 1)[0] || request.question.files[0]?.name
+            if (title) {
+              const preview = Array.from(title).slice(0, 64).join('')
+              updateSession(sessionId, (session) =>
+                session.title ? session : { ...session, title: preview }
+              )
+            }
+          } else if (!requestTitle || extensionsFallback) {
+            // 官方 Messages 未走原生标题通道（模型不支持扩展或本轮已降级）时，用 Flash 异步补标题。
+            requestFlashTitle(sessionId, apiKey, request.question, reply)
           }
         }
         break
@@ -1956,7 +2358,38 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         }
         // 收到过内容块（含丢弃的客户端工具）后不自动重发。
         if (!receivedContent) {
+          // 第三方网关不接受过大的 max_tokens 时，按报错/逐级降额重发；
+          // 不降额的话会直接报错，降额后至少能拿到模型上限内的完整回答。
+          const maxTokensError = getMaxTokensErrorInfo(error)
+          if (maxTokensError && maxTokensRetries < MAX_TOKENS_RETRIES) {
+            const next = nextMaxTokensBudget(maxOutputTokens, maxTokensError.limit)
+            if (next !== null && next < maxOutputTokens) {
+              maxTokensRetries += 1
+              maxOutputTokens = next
+              continue
+            }
+          }
+          if (
+            custom &&
+            networkRetries < MAX_NETWORK_RETRIES &&
+            isRetryableApiError(error)
+          ) {
+            // 第三方接口首字前网络失败（断网、连接重置、限流、5xx）：退避后自动重试。
+            networkRetries += 1
+            await waitForRetry(networkRetries - 1, controller.signal)
+            if (!controller.signal.aborted) {
+              continue
+            }
+          }
           if (isContextOverflow(error)) {
+            if (
+              requestMaxOutput > fallbackOutputTokens &&
+              estimatedInput + requestMaxOutput >= Math.floor(windowLimit * 0.85)
+            ) {
+              // 高输入场景下因 max_tokens 占满窗口导致的溢出，优先缩小输出预算，不误砍历史。
+              maxOutputTokens = fallbackOutputTokens
+              continue
+            }
             if (context?.tokens) {
               // 每次严格收紧历史预算。最后一次保留本轮输入，验证是否是输入本身过长。
               historyBudget =
@@ -1964,8 +2397,8 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
               context = undefined
               continue
             }
-            if (maxOutputTokens === initialOutputTokens) {
-              maxOutputTokens = custom ? 1_024 : initial.thinking ? 65_536 : 8_192
+            if (maxOutputTokens > fallbackOutputTokens) {
+              maxOutputTokens = fallbackOutputTokens
               continue
             }
             if (!reduceInput) {
@@ -2030,6 +2463,34 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             startedAt: requestStartedAt,
             firstTokenAt,
           })
+        } else if (
+          custom &&
+          receivedContent &&
+          autoContinueCount < MAX_AUTO_CONTINUATIONS &&
+          error instanceof ApiError &&
+          error.kind === 'network'
+        ) {
+          // 第三方接口流到一半断线（如 OpenCode Go / 长思考后连接被重置）：
+          // 保留已输出的内容，带着它自动续写，避免半截回答直接报错终止。
+          autoContinueCount += 1
+          continueMode = true
+          priorUsage = sumTaskUsage(priorUsage, reply.usage)
+          reply = {
+            ...reply,
+            status: 'pending',
+            stopReason: undefined,
+            stopDetails: undefined,
+            incomplete: undefined,
+            error: undefined,
+            usage: undefined,
+          }
+          updateReply(sessionId, reply)
+          await waitForRetry(autoContinueCount - 1, controller.signal)
+          if (controller.signal.aborted) {
+            reply = settleReply(reply, 'stopped', Date.now())
+            break
+          }
+          continue
         } else if (error instanceof ApiError && error.kind === 'interrupted' && reply.stopReason) {
           // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop。
           // 服务端已经算完这次请求，用量要记账，否则账单与统计对不上。
@@ -2043,11 +2504,14 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             firstTokenAt,
           })
         } else if (error instanceof ApiError) {
+          const interruptedAfterContent = custom && receivedContent && error.kind === 'network'
           reply = settleReply(reply, 'error', Date.now(), {
-            kind: error.kind,
+            kind: interruptedAfterContent ? 'interrupted' : error.kind,
             message: error.message,
             status: error.status,
-            localMessage: error.localMessage,
+            localMessage: interruptedAfterContent
+              ? { key: 'replyStreamIncomplete' }
+              : error.localMessage,
           })
           void recordChatRequestUsage({
             target,
@@ -2083,6 +2547,29 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     titleRequests.delete(controller)
     streamFlushes.delete(sessionId)
     cancelAnimationFrame(frame)
+    const metricUsage =
+      sumTaskUsage(priorUsage, reply.usage) ??
+      (reply.blocks.length > 0 && lastMessages.length > 0
+        ? estimateRequestUsage(lastMessages, reply)
+        : undefined)
+    const metricTotal = metricUsage
+      ? metricUsage.input_tokens +
+        metricUsage.cache_creation_input_tokens +
+        metricUsage.cache_read_input_tokens +
+        metricUsage.output_tokens
+      : 0
+    reply = {
+      ...reply,
+      metrics: {
+        startedAt: taskStartedAt,
+        ...(taskFirstTokenAt !== undefined ? { firstTokenAt: taskFirstTokenAt } : {}),
+        finishedAt: Date.now(),
+        ...(metricUsage && metricTotal > 0
+          ? { totalTokens: metricTotal, outputTokens: metricUsage.output_tokens }
+          : {}),
+        ...(metricUsage?.estimated ? { estimated: true } : {}),
+      },
+    }
     updateReply(sessionId, reply)
     set((state) => ({
       streaming: Object.fromEntries(

@@ -28,11 +28,49 @@ export const isContextOverflow = (error: unknown): error is ApiError =>
     contextOverflowZh.test(error.message) ||
     attachmentOverflow.test(error.message))
 
+const maxTokensField =
+  /\b(?:max_tokens|max_completion_tokens|max_output_tokens|max_output|max tokens)\b/i
+const maxTokensLimitHint =
+  /(?:too large|too big|exceed|greater than|less than|at most|maximum|must be|should be|must not|out of range|invalid|超过|超出|上限|范围)/i
+const maxTokensLimitValue =
+  /(?:<=|≤|<|maximum(?: value)?(?: is| of|:)?|at most|max(?:imum)?(?: allowed)?(?: is|:)?|limit(?: is|:)?|不能超过|最大(?:值)?(?:为|是)?)\s*[:=]?\s*(\d{3,7})/i
+const maxTokensUpperBound = /(?:>|greater than|above)\s*(\d{3,7})/i
+
+export type MaxTokensErrorInfo = {
+  /** 报错里能读出的服务端上限；读不出时为 undefined，由调用方逐级降额重试 */
+  limit?: number
+}
+
+/**
+ * 识别「max_tokens / max_output_tokens 超过模型上限」的 400：
+ * 第三方网关文案不统一，如 "max_tokens is too large"、"max_tokens must be <= 8192"。
+ * 上下文超长仍交给 isContextOverflow，不能在这里被误判成降额重试。
+ */
+export const getMaxTokensErrorInfo = (error: unknown): MaxTokensErrorInfo | null => {
+  if (!(error instanceof ApiError)) {
+    return null
+  }
+  if (error.status !== 400 && error.status !== 422) {
+    return null
+  }
+  const { message } = error
+  if (
+    isContextOverflow(error) ||
+    !maxTokensField.test(message) ||
+    !maxTokensLimitHint.test(message) ||
+    /(?:greater than|more than|at least)\s+0|positive/i.test(message)
+  ) {
+    return null
+  }
+  const match = maxTokensLimitValue.exec(message) ?? maxTokensUpperBound.exec(message)
+  const limit = match ? Number(match[1]) : undefined
+  return Number.isFinite(limit) && limit !== undefined && limit > 0 ? { limit } : {}
+}
+
 /**
  * 接口失败的统一分类。各调用方按自己的场景给同一种情况配不同文案，
  * 例如余额不足在回答、上传、朗读里措辞不同，所以这里只归类，不生成文案。
- */
-export type ApiErrorCondition =
+ */export type ApiErrorCondition =
   | 'unauthorized'
   | 'insufficientBalance'
   | 'tooLarge'

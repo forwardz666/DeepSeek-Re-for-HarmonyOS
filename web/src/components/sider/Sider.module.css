@@ -323,7 +323,9 @@
   background: var(--dsw-alias-bg-base);
   transform: translateX(calc((var(--drawer-progress) - 1) * 100%));
   will-change: transform;
-  transition: transform var(--drawer-transition);
+  transition:
+    transform var(--drawer-transition),
+    width var(--drawer-transition);
   box-sizing: border-box;
 }
 
@@ -494,9 +496,20 @@
   gap: 8px;
   height: 48px;
   padding: 0 14px;
+  border: 0;
   border-radius: 24px;
   color: var(--dsw-alias-label-tertiary);
   background: var(--dsw-alias-bg-skeleton);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+
+  > svg {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+  }
 
   input {
     flex: 1;
@@ -508,5 +521,21 @@
     background: transparent;
     font: inherit;
     font-size: 16px;
+    cursor: text;
   }
+}
+
+/* 抽屉里的搜索入口是按钮（点开进入内容搜索页），触摸后不留选中高亮 */
+button.search {
+  user-select: none;
+}
+
+.searchPlaceholder {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 16px;
+  line-height: 22px;
 }
