@@ -110,7 +110,7 @@ const BRIDGE_METHODS: string[] = [
   'setDarkBars', 'setHandlesBack', 'setBackPreviewEnabled',
   'setPickerKind',
   'setImageViewerFullscreen', 'requestRecentPhotos', 'prefetchRecentPhotos',
-  'requestHistoryExport', 'writeHistoryExport', 'finishHistoryExport',
+  'requestHistoryExport', 'writeHistoryExport', 'finishHistoryExport', 'shareExportedHtml',
   'beginImageSave', 'writeImageSave', 'finishImageSave',
   'requestRecording', 'finishRecording', 'recordingLevel',
   'recordingSize', 'readRecordingChunk',

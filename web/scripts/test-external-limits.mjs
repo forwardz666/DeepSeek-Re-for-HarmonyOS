@@ -110,6 +110,7 @@ test('Responses 正文项完成 / output_text.done 会标记 itemDone，思考�
   })
   assert.equal(messageDone.text, '最终回答')
   assert.equal(messageDone.itemDone, true)
+  assert.equal(messageDone.snapshot, true)
 
   const textDone = readOpenAIFrame('responses', { type: 'response.output_text.done' })
   assert.equal(textDone.itemDone, true)
@@ -120,6 +121,13 @@ test('Responses 正文项完成 / output_text.done 会标记 itemDone，思考�
   })
   assert.equal(reasoningDone.thinking, '思考')
   assert.notEqual(reasoningDone.itemDone, true)
+  assert.equal(reasoningDone.thinkingSnapshot, true)
+
+  const chatFinalMessage = readOpenAIFrame('chat', {
+    choices: [{ message: { role: 'assistant', content: '完整正文' }, finish_reason: 'stop' }],
+  })
+  assert.equal(chatFinalMessage.text, '完整正文')
+  assert.equal(chatFinalMessage.snapshot, true)
 })
 
 test('Chat 帧的 finish_reason=length 映射为 max_tokens，思考与正文解析正常', () => {

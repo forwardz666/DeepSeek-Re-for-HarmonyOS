@@ -4,11 +4,13 @@ import { android } from './app/android.js'
 import { setupTheme } from './app/theme.js'
 import { installKeyboardShortcuts } from './app/shortcuts.js'
 import { ensureKatex } from './services/markdown/katex.js'
+import { diagEvent, installDiagCapture } from './services/diagStore.js'
 import './app/theme.css'
 import './app/global.css'
 import './app/android.css'
 
 ensureKatex()
+installDiagCapture()
 if (android) {
   document.title = ''
   const device = android
@@ -26,5 +28,6 @@ if (android) {
 }
 setupTheme()
 installKeyboardShortcuts()
+diagEvent('info', 'app', '应用启动', `version=${android?.appVersion?.() || 'unknown'}`)
 
 createRoot(document.getElementById('root') as HTMLElement).render(<App />)

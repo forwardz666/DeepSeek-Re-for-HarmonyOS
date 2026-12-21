@@ -305,6 +305,17 @@ export const IconMultiSelectOutline16 = () => (
   </svg>
 )
 
+export const IconShareOutline16 = () => (
+  <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <path
+      d="M9.4 2.8 13.6 6.6l-4.2 3.8V8.1c-2.9 0-4.9.9-6.6 3 .4-3.7 2.7-6 6.6-6.2V2.8Z"
+      stroke="currentColor"
+      strokeWidth={1.3}
+      strokeLinejoin="round"
+    />
+  </svg>
+)
+
 export const IconPaperclipOutline16 = () => (
   <svg width={16} height={16} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
     <path

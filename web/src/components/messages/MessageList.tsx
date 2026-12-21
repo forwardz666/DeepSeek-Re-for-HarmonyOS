@@ -5,6 +5,12 @@ import {
   getVisibleMessages,
   type MessageVersions,
 } from '../../services/chat/branches.js'
+import {
+  extractTurnsFromMessages,
+  resolveActiveTurn,
+  sameTurns,
+  type Turn,
+} from '../../services/chat/turns.js'
 import { clearPendingJump, selectMessageVersion, useChatStore } from '../../services/chat/store.js'
 import type { Session } from '../../services/chat/types.js'
 import { closeSearchPanel } from '../search/searchPanelState.js'
@@ -12,6 +18,7 @@ import { AssistantMessage } from './AssistantMessage.js'
 import { JumpToBottomButton } from './JumpToBottomButton.js'
 import { ScrollToBottomContext } from './scrollContext.js'
 import { prefersReducedMotion, stepCriticallyDampedSpring, type SpringState } from './spring.js'
+import { TurnNavigator } from './TurnNavigator.js'
 import { UserMessage } from './UserMessage.js'
 import type { Message } from '../../services/chat/types.js'
 
@@ -54,6 +61,7 @@ export const MessageList = ({
   footer: React.ReactNode
 }) => {
   const isMobile = useIsMobile()
+  const rootRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const desktopFooterRef = useRef<HTMLDivElement>(null)
@@ -65,6 +73,16 @@ export const MessageList = ({
   const restoreScrollRef = useRef<{ messageId: string; top: number } | null>(null)
   const jumpAnchorRef = useRef<{ messageId: string; expiresAt: number } | null>(null)
   const searchHighlightTimerRef = useRef<number | undefined>(undefined)
+  const activeTurnFrameRef = useRef(0)
+  const activeTurnIndexRef = useRef(-1)
+  const turnJumpActiveRef = useRef<string | null>(null)
+  const turnJumpNonceRef = useRef(0)
+  const [activeTurnIndex, setActiveTurnIndex] = useState(-1)
+  const [turnJump, setTurnJump] = useState<{
+    sessionId: string
+    messageId: string
+    nonce: number
+  } | null>(null)
   const [searchHighlight, setSearchHighlight] = useState<{
     sessionId: string
     messageId: string
@@ -74,12 +92,30 @@ export const MessageList = ({
     state.pendingJump?.sessionId === session.id ? state.pendingJump : null
   )
   const messages = useMemo(() => getVisibleMessages(session), [session])
+  const rawTurns = useMemo(() => extractTurnsFromMessages(messages), [messages])
+  const previousTurnsRef = useRef<Turn[]>(rawTurns)
+  const turns = useMemo(() => {
+    const previous = previousTurnsRef.current
+    if (sameTurns(previous, rawTurns)) {
+      return previous
+    }
+    previousTurnsRef.current = rawTurns
+    return rawTurns
+  }, [rawTurns])
+  const turnIds = useMemo(() => new Set(turns.map((turn) => turn.userMessageId)), [turns])
   const pendingJumpIndex = pendingJump
     ? messages.findIndex((message) => message.id === pendingJump.messageId)
     : -1
+  const turnJumpIndex =
+    turnJump && turnJump.sessionId === session.id
+      ? messages.findIndex((message) => message.id === turnJump.messageId)
+      : -1
   const latestStart = Math.max(0, messages.length - INITIAL_MESSAGES)
-  const requiredStart =
-    pendingJumpIndex >= 0 ? Math.min(latestStart, Math.max(0, pendingJumpIndex - 1)) : latestStart
+  const requiredStart = Math.min(
+    latestStart,
+    pendingJumpIndex >= 0 ? Math.max(0, pendingJumpIndex - 1) : latestStart,
+    turnJumpIndex >= 0 ? Math.max(0, turnJumpIndex - 1) : latestStart
+  )
   const [messageWindow, setMessageWindow] = useState({
     sessionId: session.id,
     start: requiredStart,
@@ -158,6 +194,93 @@ export const MessageList = ({
     scrollTopRef.current = scroll.scrollTop
     return true
   }, [])
+  const highlightMessage = useCallback(
+    (messageId: string, nonce: number) => {
+      window.clearTimeout(searchHighlightTimerRef.current)
+      setSearchHighlight({ sessionId: session.id, messageId, nonce })
+      searchHighlightTimerRef.current = window.setTimeout(() => {
+        setSearchHighlight((current) => (current?.nonce === nonce ? null : current))
+      }, SEARCH_HIGHLIGHT_MS)
+    },
+    [session.id]
+  )
+  // 根据已挂载消息的位置找当前阅读轮次；目录刻度不依赖未挂载旧消息的高度。
+  const updateActiveTurn = useCallback(() => {
+    const scroll = scrollRef.current
+    const content = contentRef.current
+    if (!scroll || !content || turns.length === 0) {
+      if (activeTurnIndexRef.current !== -1) {
+        activeTurnIndexRef.current = -1
+        setActiveTurnIndex(-1)
+      }
+      return
+    }
+    if (turns.length === 1) {
+      if (activeTurnIndexRef.current !== 0) {
+        activeTurnIndexRef.current = 0
+        setActiveTurnIndex(0)
+      }
+      return
+    }
+    const distance = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight
+    if (distance <= STICKY_THRESHOLD) {
+      const last = turns.length - 1
+      if (activeTurnIndexRef.current !== last) {
+        activeTurnIndexRef.current = last
+        setActiveTurnIndex(last)
+      }
+      return
+    }
+    const scrollRect = scroll.getBoundingClientRect()
+    const tops = new Map<string, number>()
+    for (const element of content.querySelectorAll<HTMLElement>('[data-message-id]')) {
+      const id = element.dataset.messageId
+      if (!id || !turnIds.has(id)) {
+        continue
+      }
+      tops.set(id, element.getBoundingClientRect().top - scrollRect.top)
+    }
+    const next = resolveActiveTurn(
+      turns,
+      tops,
+      Math.min(scrollRect.height * 0.28, 160),
+      false
+    )
+    if (activeTurnIndexRef.current !== next) {
+      activeTurnIndexRef.current = next
+      setActiveTurnIndex(next)
+    }
+  }, [turnIds, turns])
+  const scheduleActiveTurn = useCallback(() => {
+    if (activeTurnFrameRef.current) {
+      return
+    }
+    activeTurnFrameRef.current = requestAnimationFrame(() => {
+      activeTurnFrameRef.current = 0
+      updateActiveTurn()
+    })
+  }, [updateActiveTurn])
+  const jumpToTurn = useCallback(
+    (index: number) => {
+      const turn = turns[index]
+      if (!turn) {
+        return
+      }
+      closeSearchPanel()
+      cancelJump()
+      jumpAnchorRef.current = null
+      stickyRef.current = false
+      setShowJumpToBottom(false)
+      turnJumpActiveRef.current = session.id
+      turnJumpNonceRef.current += 1
+      setTurnJump({
+        sessionId: session.id,
+        messageId: turn.userMessageId,
+        nonce: turnJumpNonceRef.current,
+      })
+    },
+    [cancelJump, session.id, turns]
+  )
   const stopFollowing = useCallback(() => {
     jumpAnchorRef.current = null
     cancelJump()
@@ -228,11 +351,25 @@ export const MessageList = ({
     const content = contentRef.current
     const scroll = scrollRef.current
     const desktopFooter = desktopFooterRef.current
+    const root = rootRef.current
     if (!content || !scroll) {
       return
     }
+    const syncFooterInset = () => {
+      if (!root) {
+        return
+      }
+      if (!isMobile && desktopFooter) {
+        root.style.setProperty('--turn-nav-bottom', `${desktopFooter.offsetHeight}px`)
+      } else {
+        root.style.removeProperty('--turn-nav-bottom')
+      }
+    }
+    syncFooterInset()
     // 搜索定位后的一小段时间内继续对准目标消息，避免首帧高度未稳定时被其他布局变化带偏。
     const keepView = () => {
+      syncFooterInset()
+      scheduleActiveTurn()
       const jumpAnchor = jumpAnchorRef.current
       if (jumpAnchor) {
         if (performance.now() < jumpAnchor.expiresAt) {
@@ -254,8 +391,11 @@ export const MessageList = ({
     if (!isMobile && desktopFooter) {
       observer.observe(desktopFooter)
     }
-    return () => observer.disconnect()
-  }, [alignJumpTarget, isMobile, scrollToBottom, updateJumpVisibility])
+    return () => {
+      observer.disconnect()
+      root?.style.removeProperty('--turn-nav-bottom')
+    }
+  }, [alignJumpTarget, isMobile, scheduleActiveTurn, scrollToBottom, updateJumpVisibility])
 
   // 首屏从最近几条消息开始。向上浏览时逐批补齐，保持原来的阅读位置。
   useLayoutEffect(() => {
@@ -322,7 +462,10 @@ export const MessageList = ({
       updateJumpVisibility()
       return
     }
-    if (useChatStore.getState().pendingJump?.sessionId === session.id) {
+    if (
+      useChatStore.getState().pendingJump?.sessionId === session.id ||
+      turnJumpActiveRef.current === session.id
+    ) {
       return
     }
     jumpAnchorRef.current = null
@@ -347,24 +490,65 @@ export const MessageList = ({
         messageId: pendingJump.messageId,
         expiresAt: performance.now() + SEARCH_JUMP_SETTLE_MS,
       }
-      window.clearTimeout(searchHighlightTimerRef.current)
-      setSearchHighlight({
-        sessionId: session.id,
-        messageId: pendingJump.messageId,
-        nonce: pendingJump.nonce,
-      })
-      searchHighlightTimerRef.current = window.setTimeout(() => {
-        setSearchHighlight((current) => (current?.nonce === pendingJump.nonce ? null : current))
-      }, SEARCH_HIGHLIGHT_MS)
+      highlightMessage(pendingJump.messageId, pendingJump.nonce)
       clearPendingJump(pendingJump.nonce)
     }
-  }, [alignJumpTarget, cancelJump, pendingJump, pendingJumpIndex, session.id, start])
+  }, [
+    alignJumpTarget,
+    cancelJump,
+    highlightMessage,
+    pendingJump,
+    pendingJumpIndex,
+    session.id,
+    start,
+  ])
+
+  // 对话目录跳转：必要时先扩大消息窗口挂载目标，再滚到该轮提问并短暂高亮。
+  useLayoutEffect(() => {
+    if (!turnJump || turnJump.sessionId !== session.id) {
+      return
+    }
+    if (turnJumpIndex < 0) {
+      turnJumpActiveRef.current = null
+      setTurnJump(null)
+      return
+    }
+    cancelJump()
+    stickyRef.current = false
+    if (!alignJumpTarget(turnJump.messageId)) {
+      return
+    }
+    jumpAnchorRef.current = {
+      messageId: turnJump.messageId,
+      expiresAt: performance.now() + SEARCH_JUMP_SETTLE_MS,
+    }
+    highlightMessage(turnJump.messageId, turnJump.nonce)
+    turnJumpActiveRef.current = null
+    setTurnJump(null)
+    updateJumpVisibility()
+    scheduleActiveTurn()
+  }, [
+    alignJumpTarget,
+    cancelJump,
+    highlightMessage,
+    scheduleActiveTurn,
+    session.id,
+    start,
+    turnJump,
+    turnJumpIndex,
+    updateJumpVisibility,
+  ])
 
   useEffect(closeSearchPanel, [session.id, lastMessageId])
+  useEffect(() => {
+    setTurnJump(null)
+    turnJumpActiveRef.current = null
+  }, [session.id])
   useEffect(() => cancelJump, [cancelJump])
   useEffect(
     () => () => {
       window.clearTimeout(searchHighlightTimerRef.current)
+      cancelAnimationFrame(activeTurnFrameRef.current)
     },
     []
   )
@@ -397,6 +581,7 @@ export const MessageList = ({
       updateJumpVisibility()
     }
     const onScroll = () => {
+      scheduleActiveTurn()
       const scrollTop = el.scrollTop
       if (jumpingRef.current) {
         scrollTopRef.current = scrollTop
@@ -452,7 +637,16 @@ export const MessageList = ({
       el.removeEventListener('pointerdown', interruptJump)
       el.removeEventListener('wheel', interruptJump)
     }
-  }, [isMobile, cancelJump, scrollToBottom, updateJumpVisibility])
+  }, [isMobile, cancelJump, scheduleActiveTurn, scrollToBottom, updateJumpVisibility])
+
+  // 切换会话、消息窗口或断点后立即刷新当前轮次（含初始滚到底部后的状态）。
+  useLayoutEffect(() => {
+    if (activeTurnFrameRef.current) {
+      cancelAnimationFrame(activeTurnFrameRef.current)
+      activeTurnFrameRef.current = 0
+    }
+    updateActiveTurn()
+  }, [isMobile, session.id, start, updateActiveTurn])
 
   const lastIndex = messages.length - 1
   const uploadRetryId = getUploadRetryId(messages, streaming)
@@ -464,64 +658,77 @@ export const MessageList = ({
       onClick={jumpToBottom}
     />
   )
+  const turnNavigator =
+    turns.length > 1 ? (
+      <TurnNavigator
+        turns={turns}
+        activeIndex={activeTurnIndex}
+        isMobile={isMobile}
+        onJump={jumpToTurn}
+      />
+    ) : null
   return (
     <ScrollToBottomContext.Provider value={stopFollowing}>
-      <div ref={isMobile ? undefined : scrollRef} className={styles.container}>
-        <div className={styles.scrollArea}>
-          <div ref={isMobile ? scrollRef : undefined} className={styles.scroll}>
-            <div ref={contentRef} className={styles.column}>
-              {messages.slice(start).map((message, offset) => {
-                const index = start + offset
-                const highlightNonce =
-                  searchHighlight?.sessionId === session.id &&
-                  searchHighlight.messageId === message.id
-                    ? searchHighlight.nonce
-                    : null
-                return message.role === 'user' ? (
-                  <UserMessage
-                    key={message.id}
-                    sessionId={session.id}
-                    message={message}
-                    retryUploadId={uploadRetryId}
-                    isFirst={index === 0}
-                    isLast={index === lastIndex || index === lastIndex - 1}
-                    busy={streaming}
-                    searchHighlightNonce={highlightNonce}
-                    versions={versions.get(message.id) ?? EMPTY_VERSIONS}
-                    onSelectVersion={selectVersion}
-                  />
-                ) : (
-                  <AssistantMessage
-                    key={message.id}
-                    sessionId={session.id}
-                    message={message}
-                    isLast={index === lastIndex}
-                    streaming={streaming && index === lastIndex}
-                    busy={streaming}
-                    searchHighlightNonce={highlightNonce}
-                    versions={versions.get(message.id) ?? EMPTY_VERSIONS}
-                    onSelectVersion={selectVersion}
-                  />
-                )
-              })}
+      <div ref={rootRef} className={styles.root}>
+        <div ref={isMobile ? undefined : scrollRef} className={styles.container}>
+          <div className={styles.scrollArea}>
+            <div ref={isMobile ? scrollRef : undefined} className={styles.scroll}>
+              <div ref={contentRef} className={styles.column}>
+                {messages.slice(start).map((message, offset) => {
+                  const index = start + offset
+                  const highlightNonce =
+                    searchHighlight?.sessionId === session.id &&
+                    searchHighlight.messageId === message.id
+                      ? searchHighlight.nonce
+                      : null
+                  return message.role === 'user' ? (
+                    <UserMessage
+                      key={message.id}
+                      sessionId={session.id}
+                      message={message}
+                      retryUploadId={uploadRetryId}
+                      isFirst={index === 0}
+                      isLast={index === lastIndex || index === lastIndex - 1}
+                      busy={streaming}
+                      searchHighlightNonce={highlightNonce}
+                      versions={versions.get(message.id) ?? EMPTY_VERSIONS}
+                      onSelectVersion={selectVersion}
+                    />
+                  ) : (
+                    <AssistantMessage
+                      key={message.id}
+                      sessionId={session.id}
+                      message={message}
+                      isLast={index === lastIndex}
+                      streaming={streaming && index === lastIndex}
+                      busy={streaming}
+                      searchHighlightNonce={highlightNonce}
+                      versions={versions.get(message.id) ?? EMPTY_VERSIONS}
+                      onSelectVersion={selectVersion}
+                    />
+                  )
+                })}
+              </div>
             </div>
+            {isMobile ? turnNavigator : null}
+            {isMobile ? (
+              <div ref={jumpSlotRef} className={styles.mobileJumpSlot}>
+                {jumpButton}
+              </div>
+            ) : null}
           </div>
           {isMobile ? (
-            <div ref={jumpSlotRef} className={styles.mobileJumpSlot}>
-              {jumpButton}
+            footer
+          ) : (
+            <div ref={desktopFooterRef} className={styles.desktopFooter}>
+              <div ref={jumpSlotRef} className={styles.desktopJumpSlot}>
+                {jumpButton}
+              </div>
+              {footer}
             </div>
-          ) : null}
+          )}
         </div>
-        {isMobile ? (
-          footer
-        ) : (
-          <div ref={desktopFooterRef} className={styles.desktopFooter}>
-            <div ref={jumpSlotRef} className={styles.desktopJumpSlot}>
-              {jumpButton}
-            </div>
-            {footer}
-          </div>
-        )}
+        {!isMobile ? turnNavigator : null}
       </div>
     </ScrollToBottomContext.Provider>
   )

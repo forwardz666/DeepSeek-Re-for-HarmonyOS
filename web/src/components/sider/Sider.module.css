@@ -96,6 +96,7 @@
   flex: 1;
   min-height: 0;
   margin-top: 24px;
+  background-color: inherit;
 }
 
 .list {
@@ -105,22 +106,30 @@
   overflow-y: auto;
   /* 原生滚动条太细、在触摸屏上拖不动：隐藏掉，改用下面的自定义滚动条 */
   scrollbar-width: none;
+  -ms-overflow-style: none;
+  background-color: inherit;
 }
 
 .list::-webkit-scrollbar {
   display: none;
+  width: 0;
+  height: 0;
+  background: transparent;
 }
 
-/* 侧边栏历史列表的自定义滚动条：覆盖在列表右侧，命中区 20px，拇指可拖动 */
+/* 侧边栏历史列表的自定义滚动条：覆盖在列表右侧，命中区 20px，拇指可拖动。
+   滑块 2px 贴边，轨道底色继承侧栏，避免占空间或露出异色背景。 */
 .scrollbar {
   position: absolute;
   top: 2px;
-  right: 0;
+  right: -12px;
   bottom: 2px;
   z-index: 24;
   box-sizing: border-box;
   width: 20px;
-  padding: 0 2px 0 10px;
+  padding: 0 1px 0 17px;
+  /* 与侧栏使用同一底色，盖住原生滚动条/黑底，避免滑块底下出现一条异色空栏 */
+  background-color: inherit;
   cursor: pointer;
   touch-action: none;
 }
@@ -128,9 +137,13 @@
 .scrollThumb {
   width: 100%;
   min-height: 36px;
-  border-radius: 5px;
+  border-radius: 999px;
   background: var(--scroll-color-hover, rgba(0, 0, 0, 0.15));
   transition: background-color 120ms ease;
+}
+
+[data-android] .scrollbar {
+  right: 0;
 }
 
 .scrollbar[data-dragging] .scrollThumb,

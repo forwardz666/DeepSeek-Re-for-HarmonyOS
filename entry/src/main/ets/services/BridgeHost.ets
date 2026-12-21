@@ -196,7 +196,8 @@ export class BridgeHost {
     if (slash >= 0) {
       name = name.substring(slash + 1)
     }
-    name = name.replace(/[^\w.\-]+/g, '_')
+    // 只去掉路径分隔符和非法字符，保留中文标题（分享 HTML 用会话标题命名）
+    name = name.replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim()
     if (name === '' || name === '.' || name === '..') {
       return null
     }

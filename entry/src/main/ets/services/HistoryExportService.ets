@@ -10,7 +10,7 @@ import { BridgeHost } from './BridgeHost'
  * Web 层负责串行推进并展示进度（android-export 事件）。
  */
 export class HistoryExportService {
-  private static readonly EXPORT_SUBDIR: string = 'DeepSeek Re'
+  static readonly EXPORT_SUBDIR: string = 'DeepSeek Re'
   private static readonly MAX_CHUNK: number = 65536
 
   private readonly host: BridgeHost

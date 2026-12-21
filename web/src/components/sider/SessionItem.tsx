@@ -7,6 +7,7 @@ import {
   IconEllipsisOutline16,
   IconMultiSelectOutline16,
   IconPinOutline16,
+  IconShareOutline16,
   IconTrashOutline16,
 } from '../base/icons.js'
 import { renameSession, selectSession } from '../../services/chat/store.js'
@@ -24,6 +25,7 @@ export const SessionItem = memo(function SessionItem({
   onDelete,
   onTogglePin,
   onMultiSelect,
+  onShare,
   selection,
 }: {
   session: SessionSummary
@@ -32,6 +34,7 @@ export const SessionItem = memo(function SessionItem({
   onDelete: (session: SessionSummary) => void
   onTogglePin: (session: SessionSummary) => void
   onMultiSelect: (session: SessionSummary) => void
+  onShare: (session: SessionSummary) => void
   selection?: { checked: boolean; toggle: () => void }
 }) {
   const t = useTranslate()
@@ -130,6 +133,12 @@ export const SessionItem = memo(function SessionItem({
                 label: t(pinned ? 'androidUnpin' : 'androidPinned'),
                 icon: <IconPinOutline16 />,
                 onSelect: () => onTogglePin(session),
+              },
+              {
+                key: 'share',
+                label: t('share'),
+                icon: <IconShareOutline16 />,
+                onSelect: () => onShare(session),
               },
               {
                 key: 'multiselect',

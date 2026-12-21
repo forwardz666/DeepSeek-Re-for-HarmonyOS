@@ -19,15 +19,15 @@
 [data-android] .sidebarMenu {
   display: flex;
   flex-direction: column;
-  width: 194.1333px;
+  width: max-content;
+  min-width: 116px;
   max-width: calc(100vw - 24px);
-  min-width: 0;
   padding: 0;
 
   .option {
     gap: 9.2444px;
     height: 45.1556px;
-    padding: 0 0 0 17.7778px;
+    padding: 0 22px 0 17.7778px;
     font-size: 14.9333px;
     letter-spacing: 0.1185px;
     line-height: 22.4px;

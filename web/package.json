@@ -1,6 +1,6 @@
 {
   "name": "deepseek-app-replica",
-  "version": "1.0.79",
+  "version": "1.0.83",
   "description": "复刻 DeepSeek 官方手机端交互与视觉体验，并适配 HarmonyOS（ArkTS 壳 + ArkWeb）。",
   "license": "GPL-3.0-or-later",
   "private": true,

@@ -1,6 +1,6 @@
 import clsx from 'clsx'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { android } from '../../app/android.js'
+import { android, saveAndroidHistory, shareExportedHtml } from '../../app/android.js'
 import { useTranslate } from '../../i18n/index.js'
 import {
   IconPanelLeftOutline16,
@@ -11,6 +11,8 @@ import {
   IconTrashOutline16,
   NewChatIcon,
 } from '../base/icons.js'
+import * as db from '../../services/chat/db.js'
+import { getVisibleMessages } from '../../services/chat/branches.js'
 import { setPinnedSessions, setSiderCollapsed, useSettings } from '../../services/settings.js'
 import { groupSessions } from '../../services/chat/sessionGroups.js'
 import { newChat, removeSession, useChatStore } from '../../services/chat/store.js'
@@ -99,6 +101,56 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
   }, [showAndroidSearch])
   const [deleting, setDeleting] = useState<SessionSummary[]>([])
   const deleteOne = useCallback((session: SessionSummary) => setDeleting([session]), [])
+  const sharingRef = useRef(false)
+  const shareSession = useCallback(
+    async (session: SessionSummary) => {
+      if (sharingRef.current) {
+        return
+      }
+      sharingRef.current = true
+      try {
+        const cached = useChatStore.getState().sessionCache[session.id]
+        const stored = cached ?? (await db.loadSession(session.id))
+        if (!stored) {
+          throw new Error('session not found')
+        }
+        if (!getVisibleMessages(stored).some((message) => message.role === 'user')) {
+          showToast({ key: 'shareEmpty' })
+          return
+        }
+        showToast({ key: 'shareExporting' })
+        const { exportSessionShareFile } = await import('../../services/chat/shareHtml.js')
+        const exported = await exportSessionShareFile(
+          { ...stored, title: session.title || stored.title },
+          useSettings.getState().locale
+        )
+        if (android) {
+          if (await saveAndroidHistory(exported.name, exported.blob)) {
+            showToast({ key: 'shareSaved', params: { name: exported.name } })
+            // 文件已保存到 Download/DeepSeek Re，接着拉起系统分享面板分享同一份 HTML
+            shareExportedHtml(exported.name)
+          }
+          return
+        }
+        const url = URL.createObjectURL(exported.blob)
+        const link = document.createElement('a')
+        link.href = url
+        link.download = exported.name
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(url), 10_000)
+        showToast({ key: 'shareSaved', params: { name: exported.name } })
+      } catch (error) {
+        showToast({
+          key: 'shareFailed',
+          params: { message: error instanceof Error ? error.message : String(error) },
+          type: 'error',
+        })
+      } finally {
+        sharingRef.current = false
+      }
+    },
+    []
+  )
   const togglePinned = useCallback(
     (session: SessionSummary) => {
       setPinnedSessions(
@@ -290,6 +342,7 @@ export const Sider = memo(function Sider({ mobile = false }: { mobile?: boolean 
                     pinned={pinnedIds.includes(session.id)}
                     onTogglePin={togglePinned}
                     onMultiSelect={startSelection}
+                    onShare={shareSession}
                     onDelete={deleteOne}
                     selection={
                       selecting

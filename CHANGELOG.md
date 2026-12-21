@@ -2,6 +2,41 @@
 
 各版本相对上一版的改动。回到 [README](./README.md)。
 
+## v1.0.83
+
+- **侧栏滚动条黑底修复**：此前只把滑块缩细，滚动条轨道仍是透明叠层，部分设备下会露出底下原生滚动条/异色黑色背景。现在 `.listWrap` / `.list` / 自定义滚动条都继承侧栏底色，轨道覆盖整条右侧区域，视觉上与历史列表灰底连成一片；滑块保持 2px 贴边细条，命中区 20px 可继续拖动；原生滚动条同时用 `scrollbar-width: none`、`::-webkit-scrollbar { display:none; width:0 }` 双重隐藏。
+- **开发者诊断完整版**：
+  - 请求记录覆盖**所有**模型请求（内置 DeepSeek、第三方、是否开启搜索/工具、是否流式），不再只记「第三方 + 工具循环」；新增服务商/会话/请求摘要、HTTP 状态与 Content-Type、停止原因、用量、耗时、结构化错误（kind/status/code/stack）、每轮首尾帧（截断 2000 字）、桥投递节奏与渲染统计。
+  - 自动采集 `console.error` / `console.warn`、`window.error`、`unhandledrejection` 与聊天失败事件；诊断环形缓冲扩展到最近 20 次请求 / 200 条事件，并缓存到 localStorage，重启后仍可导出。
+  - 新增 `services/diagLog.ts`：生成完整可读文本 + 完整 JSON 快照日志，文件名为 `deepseek-re-diagnostics-YYYYMMDD-HHmmss.txt`；导出统一脱敏 Authorization / Bearer / API Key / token / sk- 密钥，不记录请求正文与密钥。
+  - 设置 → 开发者诊断新增「导出日志」、环境摘要、错误/警告事件列表与各请求的响应/耗时/用量/堆栈展示；导出流程与对话分享一致：原生端保存到公共 `Download/DeepSeek Re/` 后调用 `shareExportedHtml` 拉起系统分享面板（`ShareService` 按扩展名使用 `PLAIN_TEXT` 并保留 `FILE` 兜底），Web 端走浏览器下载。
+- **测试**：新增 `web/scripts/test-diag-log.mjs`（5/5，覆盖脱敏、完整请求字段/错误/事件、文本与 JSON 日志、文件名、环境快照）。
+
+## v1.0.82
+
+- **对话跳转**（参考 DeepSeek 网页端 / BitFun harness）：聊天右侧新增细刻度竖条，每个提问轮次一条短横线，当前轮次高亮为蓝色长条。
+  - **桌面端**：鼠标悬停或键盘聚焦竖条时展开提问目录浮层（显示「第 N 轮 + 提问摘要」，当前轮高亮、自动滚动到可见位置），点击刻度或目录项跳转到该轮提问；支持方向键 / Home / End。
+  - **手机端**：不做 hover，单击刻度直接跳到对应轮次（不显示预览卡）；长按竖条约 350ms 进入选轮模式（移动超过阈值即取消，不干扰普通滑动），上下拖动时在竖条左侧浮出「第 N 轮 · 提问摘要」预览卡并高亮对应刻度，松手跳转；横向滑开或指针取消则不跳。刻度与预览卡都收窄并贴近屏幕右侧，刻度完全落在正文右侧留白内，不压正文文字。
+  - **侧栏滚动条**：历史列表的自定义滚动条滑块改为 2px 贴边细条，减少占空间，同时保留 14px 拖动热区。
+  - **轮次提取**：新增 `web/src/services/chat/turns.ts`，按当前选中分支把每条用户消息整理为一轮（标题取首个非空正文行，清理 Markdown 标记并截断到 30 字；纯附件取文件名、纯图片用「图片」占位、空消息占位）；当前轮次按已挂载消息位置计算，旧消息未加载时回退到上一轮。
+  - **跳转与懒加载**：接入 `MessageList` 现有消息窗口与搜索定位锚点：目标在窗口外时先扩大窗口挂载，再滚到该轮提问并短暂高亮，随后 650ms 内继续对齐高度变化（公式 / 图片 / Mermaid 加载）；跳转后不自动跟随底部。单轮或空会话隐藏导航。
+  - **多语言与样式**：新增 `turnOutlineLabel` / `turnLongPressHint` / `turnRound` / `turnImage` / `turnAttachment` / `turnEmpty` 中英文案；桌面目录与移动预览卡使用浅/深色主题变量。
+- **回归测试**：新增 `web/scripts/test-turn-jumps.mjs`（8/8），覆盖线性与分支轮次提取、标题清理 / 截断、图片与附件占位、当前轮次定位回退及轮次复用。
+
+## v1.0.81
+
+- **对话分享为单文件 HTML**：会话菜单新增「分享」，导出当前会话当前分支为单个 `.html`：先保存到公共 `Download/DeepSeek Re/`（无权限时申请下载目录权限，用户可见、可在文件管理中找到），随后把同一份文件复制到应用沙箱并通过系统分享面板（ShareKit）分享该 HTML 文件（微信 / QQ / 华为分享等）；桌面环境走浏览器下载。页面样式对齐 DeepSeek 分享页：顶部「来自分享的对话」与提示、右侧用户气泡（图片自动内嵌、非图片显示文件名与大小）、可折叠的「已思考（用时 N 秒）」与思考 Markdown、搜索/打开网页步骤、正文 Markdown（标题、列表、表格、代码高亮与复制、Mermaid 图表、KaTeX 公式、引用角标与底部来源面板、复制回答）、底部免责声明。
+- **离线自包含**：全部 CSS/JS 内嵌，KaTeX 样式与 woff2 字体仅在含公式时内嵌；Mermaid 在导出时预渲染为 SVG（深/浅色各一份），不打包 Mermaid 运行时；图片按 data URL 内嵌（单图 ≤ 8 MB、合计 ≤ 24 MB，超限或缺失原件时显示文件卡片）；深/浅色跟随系统。
+- **分享安全性**：只导出当前选中的分支；保存/导入的消息内容统一转义，链接仅允许 HTTP/HTTPS/mailto；不含 API Key、账户资料、用量统计或诊断信息。
+- **导出页滚动条改细**：分享 HTML 使用 6px（手机 4px）圆角滑块 + 透明轨道，覆盖手机文件管理预览里默认的宽灰滚动条；支持 `::-webkit-scrollbar` 的 WebView 精确生效，Firefox 走 `scrollbar-width: thin` 回退。
+- **侧栏会话菜单**：新增「分享」项（置顶与多选之间），安卓端菜单宽度改为按内容自适应（116px 起），减少右侧空白；原生文件名清洗保留中文标题。
+- **资源与测试**：新增 `web/scripts/update-share-katex-assets.mjs` 生成 `src/services/share/katexAssets.ts`；新增 `web/scripts/test-share-html.mjs`（3/3，覆盖当前分支过滤、HTML 转义、思考/搜索/正文/公式/来源、英文语言包与 KaTeX 资源内嵌）。原生新增 `ShareService` 与桥方法 `shareExportedHtml`，`build-profile.json5` 改为 `runtimeOS: HarmonyOS` 以使用 ShareKit（需 HarmonyOS SDK）。
+
+## v1.0.80
+
+- **修复第三方回答重复显示**：LongCat 等 Responses 接口会先通过 `response.output_text.delta` / `response.reasoning_text.delta` 逐字推送正文与思考，结束时再发 `response.output_item.done`（或 `response.completed` 里的完整 `output`）带一遍完整文本。之前只对 `response.completed` 的 fallback 做了去重，`output_item.done` 的正文与思考快照仍会再接一遍，表现为同一段回答连续出现两遍。现在 `OpenAIFrame` 区分「增量」与「完整快照」（`snapshot` / `thinkingSnapshot`）：已经收到过增量时跳过快照；Chat Completions 末帧用 `message` 给完整内容、Responses 的 message/reasoning 项完成、`response.completed` fallback 以及工具循环路径都适用。
+- **回归测试**：`test-external-limits.mjs` 增加快照标记断言；`test-external-continue.mjs` 新增 Responses 网关「先增量、再 `output_item.done`、再 `response.completed`」用例（3/3），验证正文与思考均只输出一次、用量仍正确。
+
 ## v1.0.79
 
 - **回答结束后显示任务统计**（参考 BitFun harness 任务尾行）：每条回答底部新增一行，显示累计 tokens（`19.16M` 这类紧凑格式，服务商未报用量按字符估算并标 `≈`）、`TTFT 4.18秒`、生成速度 `84.4 t/s`、总耗时 `18分钟 37秒`，以及「以上内容均由 AI 生成，仅供参考」。中英文随界面语言切换；旧消息没有耗时数据时只显示能拿到的 tokens。统计字段存进 `AssistantMessage.metrics`（`startedAt` / `firstTokenAt` / `finishedAt` / `totalTokens` / `outputTokens` / `estimated`），自动续写多轮会累加 tokens。

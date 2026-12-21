@@ -9,6 +9,7 @@ import { StorageService } from '../services/StorageService'
 import { HistoryExportService } from '../services/HistoryExportService'
 import { ImageSaveService } from '../services/ImageSaveService'
 import { RecordingService } from '../services/RecordingService'
+import { ShareService } from '../services/ShareService'
 import { SpeechService } from '../services/SpeechService'
 
 /**
@@ -28,6 +29,7 @@ export class DeepSeekBridge extends BridgeHost {
   private readonly historyExport: HistoryExportService
   private readonly imageSave: ImageSaveService
   private readonly recording: RecordingService
+  private readonly share: ShareService
   private readonly speech: SpeechService
   private readonly chatProxy: ChatProxyService
 
@@ -37,6 +39,7 @@ export class DeepSeekBridge extends BridgeHost {
     this.historyExport = new HistoryExportService(this)
     this.imageSave = new ImageSaveService(this)
     this.recording = new RecordingService(this)
+    this.share = new ShareService(this)
     this.speech = new SpeechService(this)
     this.chatProxy = new ChatProxyService(this, this.storage)
   }
@@ -271,6 +274,11 @@ export class DeepSeekBridge extends BridgeHost {
 
   finishHistoryExport(): boolean {
     return this.historyExport.finishHistoryExport()
+  }
+
+  /** 把刚保存到 Download/DeepSeek Re 的导出文件用系统分享面板分享出去 */
+  shareExportedHtml(name: string): boolean {
+    return this.share.shareExportedFile(name)
   }
 
   /** 页面销毁时关闭仍在写的导出文件 */

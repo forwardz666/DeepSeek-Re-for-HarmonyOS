@@ -29,6 +29,8 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 | 对话、流式回复、深度思考、联网搜索 | ✅ | ✅（Web 层直连 DeepSeek API） |
 | Markdown / KaTeX 公式 / Mermaid 图表 / 代码高亮 | ✅ | ✅ |
 | 历史会话管理、搜索 | ✅ | ✅ |
+| 对话跳转（右侧轮次刻度 + 提问目录） | — | ✅（电脑悬停目录点击跳转；手机单击刻度跳转，长按竖条预览并拖动选轮） |
+| 开发者诊断与日志导出 | — | ✅（全请求/错误/环境采集，导出文本+JSON 日志，保存到下载目录并拉起系统分享） |
 | 导入 Android 版导出的数据备份（ZIP） | — | ✅ |
 | 导出全部历史对话（进度显示，保存到 `Download/DeepSeek Re/`） | ✅（SAF 选目录） | ✅（公共下载目录，首次启动申请授权） |
 | 外观主题（浅色 / 深色 / 跟随系统） | ✅ | ✅（含系统深浅色自动跟随） |
@@ -46,11 +48,15 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 
 ## 更新记录
 
-### v1.0.79
+### v1.0.83
 
-- **回答结束显示任务统计**：每条回答底部新增一行：累计 tokens、TTFT 首 token 延迟、生成速度（t/s）、总耗时，以及「以上内容均由 AI 生成，仅供参考」。
-- **第三方接口断流自动续写**：OpenCode Go / LongCat 等长思考流被网络或网关中断时，会保留已输出内容并自动接着写（最多 2 次），不再弹出一大段 JSON 报错；仍失败可点「继续生成」。
-- **网络错误提示更清楚**：第三方接口连接中断改为显示「网络异常 / 回答可能不完整」，不会再出现原始错误代码串。
+本次发布是上次 v1.0.79 之后累计的全部更新（v1.0.80 → v1.0.83）：
+
+- **对话分享为 HTML**：会话菜单新增「分享」，导出当前分支为单个离线 HTML，保存到 `Download/DeepSeek Re/` 后拉起系统分享面板；内置思考过程、搜索步骤、正文、公式/图表、来源与复制按钮，图片和 KaTeX 资源自包含，滚动条改细。
+- **对话跳转**：聊天右侧新增轮次刻度，电脑端悬停展开提问目录点击跳转；手机端单击刻度直接跳转，长按显示「第 N 轮 · 提问摘要」并上下拖动选轮，松手跳转；旧消息未加载也能自动补齐后定位并短暂高亮。
+- **开发者诊断完整版**：自动记录所有对话请求、响应、错误与警告、未捕获异常、运行环境、桥投递节奏和渲染统计，最近诊断本地缓存；新增「导出日志」，生成可读文本 + 完整 JSON 快照并自动脱敏，保存到下载目录后拉起系统分享面板。
+- **回答与接口修复**：修复 Responses 网关先流式增量、再发完整快照导致的第三方回答重复显示。
+- **侧栏细节**：历史列表滚动条轨道与侧栏同色，不再露出黑色背景；滑块改为贴边 2px 细条；会话菜单加入「分享」并收窄宽度。
 
 更早版本的更新记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
@@ -60,7 +66,7 @@ DeepSeek App Replica 的 HarmonyOS（OpenHarmony）适配版 —— 尽可能复
 
 - **开发者模式 + hdc 安装（推荐）**：在设备的「设置 → 关于」中连点版本号开启开发者模式，随后：
   ```bash
-  hdc install dsreplica-1.0.79-unsigned.hap
+  hdc install dsreplica-1.0.83-unsigned.hap
   ```
 - **DevEco Studio 签名后安装**：使用 DevEco Studio 的「Build → Build App(s)/Hap(s)」或在工程中配置你自己的 `signingConfigs` 签名后安装。仓库内的 `build-profile.json5` 出于安全考虑未附带任何签名材料。
 
@@ -123,14 +129,7 @@ hvigorw assembleHap --mode module -p product=default --no-daemon
 
 构建输出：`entry/build/default/outputs/default/entry-default-unsigned.hap`（未配置签名时）。发布包按 `dsreplica-<versionName>-unsigned.hap` 命名，版本号取自 `AppScope/app.json5`。
 
-> 命令行构建需让 `OHOS_BASE_SDK_HOME` 指向的目录下存在以 `compileSdkVersion`（如 `26.0.0`）命名的 SDK 子目录。若本机 SDK 目录名是版本号（如 `26.0.0.18_1`），可建一层链接再指向它：
->
-> ```bash
-> mkdir -p ~/ohos-sdk && ln -sfn /path/to/sdk/26.0.0.18_1 ~/ohos-sdk/26.0.0
-> OHOS_BASE_SDK_HOME=~/ohos-sdk hvigorw assembleHap --mode module -p product=default --no-daemon
-> ```
->
-> 工程级 `build-profile.json5` 不要写 `runtimeOS` 字段：命令行 hvigor 的 schema 只接受 `HarmonyOS`，写了会让 OpenHarmony 构建在配置校验阶段直接失败。
+> 命令行构建需要 **HarmonyOS SDK（API 26，含 HMS / ShareKit）**：`local.properties` 的 `sdk.dir` 指向包含 `default/openharmony` 与 `default/hms` 的 SDK 根目录（DevEco Studio 的 SDK 或本机影子 SDK 均可）。「分享」按钮会调用系统分享面板（ShareKit），因此工程级 `build-profile.json5` 声明了 `runtimeOS: HarmonyOS`；只有 OpenHarmony SDK 时无法编译分享功能。
 
 > Web 层源码已随本仓库提供（`web/` 目录），无需再去上游拉取。上游原版面向 Android，其 `android/` 子目录在 `web/android/` 中仅作参考，不参与鸿蒙构建。
 >

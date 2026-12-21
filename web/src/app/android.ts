@@ -54,6 +54,8 @@ type AndroidBridge = {
   requestHistoryExport: (name: string) => void
   writeHistoryExport: (bytes: string) => boolean
   finishHistoryExport: () => boolean
+  /** 用系统分享面板分享刚保存到 Download/DeepSeek Re 的文件（Html 分享页） */
+  shareExportedHtml?: (name: string) => boolean
   beginImageSave: (name: string, mime: string) => boolean
   writeImageSave: (bytes: string) => boolean
   finishImageSave: (keep: boolean) => boolean
@@ -191,6 +193,19 @@ export const saveAndroidHistory = async (
     if (!closed) {
       device.finishHistoryExport()
     }
+  }
+}
+
+/** 分享刚保存的导出文件；原生不支持或失败时返回 false（文件仍已保存） */
+export const shareExportedHtml = (name: string): boolean => {
+  const device = android
+  if (!device?.shareExportedHtml) {
+    return false
+  }
+  try {
+    return device.shareExportedHtml(name)
+  } catch {
+    return false
   }
 }
 

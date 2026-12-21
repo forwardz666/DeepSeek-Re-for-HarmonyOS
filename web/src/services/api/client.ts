@@ -1,6 +1,12 @@
 import { android } from '../../app/android.js'
 import { translate, type TranslationMessage } from '../../i18n/index.js'
-import { diagBegin, type DiagFrame, type DiagHandle } from '../diagStore.js'
+import {
+  diagBegin,
+  toDiagErrorInfo,
+  type DiagFrame,
+  type DiagHandle,
+  type DiagUsage,
+} from '../diagStore.js'
 import { CHAT_API_PATHS, resolveChatEndpoint, type ChatConfig } from './chatConfig.js'
 import {
   openAIRequest,
@@ -257,14 +263,49 @@ async function* streamMessage(
   apiKey: string,
   body: CreateMessageRequest,
   signal: AbortSignal,
-  onExtensionsFallback?: () => void
+  onExtensionsFallback?: () => void,
+  diag?: DiagHandle
 ) {
   const response = await withDeepSeekExtensionsFallback(
     body,
     (requestBody) => openMessageStream(apiKey, requestBody, signal),
     onExtensionsFallback
   )
-  yield* readAnthropicStream(response, signal)
+  diag?.response({
+    status: response.status,
+    contentType: response.headers.get('Content-Type') ?? '',
+  })
+  let text = 0
+  let thinking = 0
+  let events = 0
+  let completed = false
+  try {
+    for await (const event of readAnthropicStream(response, signal)) {
+      events += 1
+      if (event.type === 'content_block_delta') {
+        if (event.delta.type === 'text_delta') {
+          text += event.delta.text.length
+        } else if (event.delta.type === 'thinking_delta') {
+          thinking += event.delta.thinking.length
+        }
+      }
+      yield event
+    }
+    completed = true
+  } finally {
+    diag?.push({
+      round: 1,
+      kind: 'messages',
+      first: '(DeepSeek Anthropic Messages SSE)',
+      last: `events=${events} text=${text} thinking=${thinking}`,
+      frames: events,
+      tools: 0,
+      textChars: text,
+      thinkingChars: thinking,
+      complete: completed,
+      nonSse: '',
+    })
+  }
 }
 
 /**
@@ -462,6 +503,7 @@ const openAndroidChat = (
     switch (chunk.type) {
       case 'headers': {
         headersReceived = true
+        diag?.response({ status: chunk.status, contentType: chunk.mime })
         const bodyStream = chunk.status === 204 || chunk.status === 205 ? null : stream
         resolve(
           new Response(bodyStream, {
@@ -523,24 +565,39 @@ export const streamChatMessage = (
   sessionId?: string,
   options?: { onExtensionsFallback?: () => void }
 ) => {
+  const external = Boolean(config.endpoint)
+  const targetConfig: ChatConfig = external
+    ? {
+        ...config,
+        // 服务商地址可能只填了 base URL（如 OpenCode Go 的 .../openai/v1），
+        // 这里按协议格式补全 /chat/completions、/responses 或 /messages。
+        endpoint: resolveChatEndpoint(config.endpoint, config.format),
+      }
+    : config
+  const endpoint = external
+    ? targetConfig.endpoint
+    : config.format === 'messages'
+      ? `${ANTHROPIC_BASE_URL}/messages`
+      : `${API_ORIGIN}${CHAT_API_PATHS[config.format]}`
+  const diag = diagBegin({
+    endpoint,
+    format: config.format,
+    toolProtocol: config.toolProtocol ?? 'none',
+    model: body.model,
+    stream: true,
+    hasTools: Boolean(toolExecutor && body.search),
+    providerKind: external ? 'external' : 'deepseek',
+    providerName: external ? config.name || 'External' : 'DeepSeek',
+    providerId: config.providerId ?? (external ? '' : 'deepseek'),
+    sessionId: sessionId ?? '',
+    requestDetail: `messages=${body.messages.length} max_tokens=${body.max_tokens} thinking=${
+      body.thinking.type
+    } search=${Boolean(body.search)} serverTools=${body.tools?.length ?? 0} safety_check=${Boolean(
+      body.safety_check
+    )} title=${Boolean(body.title?.enabled)}`,
+  })
   if (config.endpoint) {
-    // 服务商地址可能只填了 base URL（如 OpenCode Go 的 .../openai/v1），
-    // 这里按协议格式补全 /chat/completions、/responses 或 /messages。
-    const targetConfig: ChatConfig = {
-      ...config,
-      endpoint: resolveChatEndpoint(config.endpoint, config.format),
-    }
     if (toolExecutor && body.search) {
-      // 工具循环是第三方 API 最易出问题的路径（正文形态多变 + 多轮往返），
-      // 统一记录一次请求的关键现场，供设置页「开发者诊断」查看。
-      const diag = diagBegin({
-        endpoint: targetConfig.endpoint,
-        format: targetConfig.format,
-        toolProtocol: targetConfig.toolProtocol ?? 'none',
-        model: body.model,
-        stream: true,
-        hasTools: true,
-      })
       if (targetConfig.format === 'responses' && targetConfig.toolProtocol === 'openai-responses') {
         return withDiagFinish(
           streamResponsesWithTools(targetConfig, body, signal, toolExecutor, diag, sessionId),
@@ -560,26 +617,37 @@ export const streamChatMessage = (
         )
       }
     }
-    return streamCompatibleMessage(
-      targetConfig,
-      body,
-      signal,
-      false,
-      sessionId,
-      options?.onExtensionsFallback
+    return withDiagFinish(
+      streamCompatibleMessage(
+        targetConfig,
+        body,
+        signal,
+        false,
+        sessionId,
+        options?.onExtensionsFallback,
+        diag
+      ),
+      diag
     )
   }
   if (config.format === 'messages') {
-    return streamMessage(apiKey, body, signal, options?.onExtensionsFallback)
+    return withDiagFinish(
+      streamMessage(apiKey, body, signal, options?.onExtensionsFallback, diag),
+      diag
+    )
   }
-  const endpoint = `${API_ORIGIN}${CHAT_API_PATHS[config.format]}`
-  return streamCompatibleMessage(
-    { ...config, endpoint, apiKey },
-    body,
-    signal,
-    true,
-    sessionId,
-    options?.onExtensionsFallback
+  const apiEndpoint = `${API_ORIGIN}${CHAT_API_PATHS[config.format]}`
+  return withDiagFinish(
+    streamCompatibleMessage(
+      { ...config, endpoint: apiEndpoint, apiKey },
+      body,
+      signal,
+      true,
+      sessionId,
+      options?.onExtensionsFallback,
+      diag
+    ),
+    diag
   )
 }
 
@@ -960,9 +1028,24 @@ const toToolUseBlock = (execution: ClientToolExecution, id: string): ServerToolU
   }
 }
 
+const summarizeDiagUsage = (usage?: MessageUsage): DiagUsage | undefined => {
+  if (!usage) {
+    return undefined
+  }
+  const input =
+    usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens
+  const output = usage.output_tokens
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    totalTokens: input + output,
+    estimated: Boolean(usage.estimated),
+  }
+}
+
 /**
- * 给工具循环套一层收尾：无论正常结束还是抛错，都把最终解析结果写进诊断面板，
- * 这样「正文 0 字」还是「抛了异常」一眼可辨。
+ * 给请求流套一层收尾：无论正常结束还是抛错，都把最终解析结果、停止原因、
+ * 用量与结构化错误写进诊断面板，这样「正文 0 字」还是「抛了异常」一眼可辨。
  */
 async function* withDiagFinish(
   source: AsyncGenerator<MessageStreamEvent>,
@@ -970,6 +1053,8 @@ async function* withDiagFinish(
 ): AsyncGenerator<MessageStreamEvent> {
   let text = 0
   let thinking = 0
+  let stopReason = ''
+  let usage: MessageUsage | undefined
   try {
     for await (const event of source) {
       if (event.type === 'content_block_delta') {
@@ -978,16 +1063,40 @@ async function* withDiagFinish(
         } else if (event.delta.type === 'thinking_delta') {
           thinking += event.delta.thinking.length
         }
+      } else if (event.type === 'message_delta') {
+        stopReason = event.delta.stop_reason ?? stopReason
+        if (event.usage) {
+          usage = mergeUsage(usage, event.usage)
+        }
       }
       yield event
     }
-    diag?.finish({ text, thinking })
-  } catch (error) {
     diag?.finish({
       text,
       thinking,
-      error: error instanceof Error ? error.message : String(error),
+      ...(stopReason ? { stopReason } : {}),
+      ...(usage ? { usage: summarizeDiagUsage(usage) } : {}),
     })
+  } catch (error) {
+    const aborted = error instanceof Error && error.name === 'AbortError'
+    if (aborted) {
+      diag?.finish({
+        text,
+        thinking,
+        stopReason: 'aborted',
+        ...(usage ? { usage: summarizeDiagUsage(usage) } : {}),
+      })
+    } else {
+      const detail = toDiagErrorInfo(error)
+      diag?.finish({
+        text,
+        thinking,
+        error: detail.message,
+        errorDetail: detail,
+        ...(stopReason ? { stopReason } : {}),
+        ...(usage ? { usage: summarizeDiagUsage(usage) } : {}),
+      })
+    }
     throw error
   }
 }
@@ -1026,6 +1135,10 @@ async function* streamResponsesWithTools(
       credentials: 'omit',
       redirect: 'error',
       signal,
+    })
+    diag?.response({
+      status: response.status,
+      contentType: response.headers.get('Content-Type') ?? '',
     })
     return { response, close: () => {} }
   }
@@ -1087,14 +1200,14 @@ async function* streamResponsesWithTools(
         for (const call of frame.toolCalls ?? []) {
           mergeToolCall(calls, call)
         }
-        if (frame.thinking) {
+        if (frame.thinking && !(frame.thinkingSnapshot && thinkingChars > 0)) {
           thinkingChars += frame.thinking.length
           blocks.push('thinking', frame.thinking)
         }
         // response.completed 的 fallback 会从 response.output 再取一遍正文；
         // 若本轮已经通过 delta / output_item.done 收到过正文，这里就不能重复追加，
         // 否则同一条回答会显示两遍（部分网关同时发这两种事件）。
-        if (frame.text && !(frame.done && textChars > 0)) {
+        if (frame.text && !((frame.done || frame.snapshot) && textChars > 0)) {
           textChars += frame.text.length
           blocks.push('text', frame.text)
         }
@@ -1298,6 +1411,10 @@ async function* streamChatWithTools(
       redirect: 'error',
       signal,
     })
+    diag?.response({
+      status: response.status,
+      contentType: response.headers.get('Content-Type') ?? '',
+    })
     return { response, close: () => {} }
   }
   // 全程共享一个块序列（同 responses 分支）
@@ -1335,11 +1452,11 @@ async function* streamChatWithTools(
           if (delta.arguments) call.arguments += delta.arguments
           calls.set(delta.index, call)
         }
-        if (frame.thinking) {
+        if (frame.thinking && !(frame.thinkingSnapshot && thinkingChars > 0)) {
           thinkingChars += frame.thinking.length
           blocks.push('thinking', frame.thinking)
         }
-        if (frame.text) {
+        if (frame.text && !(frame.snapshot && textChars > 0)) {
           textChars += frame.text.length
           blocks.push('text', frame.text)
         }
@@ -1474,6 +1591,10 @@ async function* streamAnthropicWithTools(
       credentials: 'omit',
       redirect: 'error',
       signal,
+    })
+    diag?.response({
+      status: response.status,
+      contentType: response.headers.get('Content-Type') ?? '',
     })
     return { response, close: () => {} }
   }
@@ -1638,7 +1759,8 @@ async function* streamCompatibleMessage(
   signal: AbortSignal,
   deepSeek: boolean,
   sessionId?: string,
-  onExtensionsFallback?: () => void
+  onExtensionsFallback?: () => void,
+  diag?: DiagHandle
 ): AsyncGenerator<MessageStreamEvent> {
   const { endpoint, format, apiKey } = config
   const serialize = (requestBody: CreateMessageRequest) =>
@@ -1650,7 +1772,7 @@ async function* streamCompatibleMessage(
   signal.throwIfAborted()
   const native =
     android && !deepSeek
-      ? openAndroidChat(android, config, serialize(body), signal, undefined, sessionId)
+      ? openAndroidChat(android, config, serialize(body), signal, diag, sessionId)
       : undefined
   try {
     const send = (requestBody: CreateMessageRequest) =>
@@ -1682,11 +1804,45 @@ async function* streamCompatibleMessage(
       : deepSeek
         ? await withDeepSeekExtensionsFallback(body, send, onExtensionsFallback)
         : await send(body)
+    diag?.response({
+      status: response.status,
+      contentType: response.headers.get('Content-Type') ?? '',
+    })
     if (!response.ok) {
       throw await readErrorResponse(response, 'http', `HTTP ${response.status}`)
     }
     if (format === 'messages') {
-      yield* readAnthropicStream(response, signal)
+      let text = 0
+      let thinking = 0
+      let events = 0
+      let completed = false
+      try {
+        for await (const event of readAnthropicStream(response, signal)) {
+          events += 1
+          if (event.type === 'content_block_delta') {
+            if (event.delta.type === 'text_delta') {
+              text += event.delta.text.length
+            } else if (event.delta.type === 'thinking_delta') {
+              thinking += event.delta.thinking.length
+            }
+          }
+          yield event
+        }
+        completed = true
+      } finally {
+        diag?.push({
+          round: 1,
+          kind: 'messages',
+          first: '(Anthropic Messages SSE)',
+          last: `events=${events} text=${text} thinking=${thinking}`,
+          frames: events,
+          tools: 0,
+          textChars: text,
+          thinkingChars: thinking,
+          complete: completed,
+          nonSse: '',
+        })
+      }
       return
     }
     let block: 'text' | 'thinking' | undefined
@@ -1697,29 +1853,62 @@ async function* streamCompatibleMessage(
     let complete = false
     let frameCount = 0
     let textSeen = false
+    let thinkingSeen = false
     let itemDone = false
+    let textChars = 0
+    let thinkingChars = 0
+    let firstSample = ''
+    let lastSample = ''
+    let samplePushed = false
+    const pushSample = (finished: boolean): void => {
+      if (samplePushed) {
+        return
+      }
+      samplePushed = true
+      diag?.push({
+        round: 1,
+        kind: format,
+        first: firstSample || '(空)',
+        last: lastSample || '(空)',
+        frames: frameCount,
+        tools: 0,
+        textChars,
+        thinkingChars,
+        complete: finished,
+        nonSse: '',
+      })
+    }
     for await (const packet of readStreamPayloads(response, signal)) {
       if (packet.done) {
+        lastSample = '[DONE]'
         // [DONE] 代表服务端已正常收尾（chat 与 responses 都适用）。
         complete = true
         break
       }
       frameCount += 1
+      if (!firstSample) {
+        firstSample = packet.data
+      }
+      lastSample = packet.data
       const frame = readOpenAIFrame(format, packet.payload)
       if (frame.error) {
+        pushSample(false)
         throw new ApiError('stream', frame.error.message, undefined, frame.error.code)
       }
       if (packet.eventName === 'error') {
+        pushSample(false)
         throw new ApiError('stream', packet.data)
       }
       if (frame.itemDone) {
         itemDone = true
       }
-      // response.completed 的 fallback 会从 response.output 再取一遍正文，
-      // 本轮如果已经通过 delta / output_item.done 收到过正文就不再重复追加。
-      const frameText = frame.done && textSeen ? undefined : frame.text
+      // response.completed / output_item.done 等整段快照会带完整正文，
+      // 本轮如果已经通过增量收到过同一段正文就不再追加，避免整段回答输出两遍。
+      const frameText = (frame.done || frame.snapshot) && textSeen ? undefined : frame.text
+      const frameThinking =
+        frame.thinking && !(frame.thinkingSnapshot && thinkingSeen) ? frame.thinking : undefined
       const deltas = [
-        ['thinking', frame.thinking],
+        ['thinking', frameThinking],
         ['text', frameText],
       ] as const
       for (const [type, delta] of deltas) {
@@ -1728,6 +1917,10 @@ async function* streamCompatibleMessage(
         }
         if (type === 'text') {
           textSeen = true
+          textChars += delta.length
+        } else {
+          thinkingSeen = true
+          thinkingChars += delta.length
         }
         if (block !== type) {
           if (block) {
@@ -1764,12 +1957,14 @@ async function* streamCompatibleMessage(
     // 不发 response.completed、也不发 [DONE]，发完最后一个 delta 就关闭连接；
     // 此前非工具路径会把它判成 interrupted，把已收到的正文整轮丢弃。
     if (!complete && frameCount === 0) {
+      pushSample(false)
       throw new ApiError('interrupted', '')
     }
     // 收到过内容但没有任何收尾标记（chat 的 finish_reason/[DONE]，responses 的
     // completed/incomplete/正文项 done）就连接关闭：保留已收到的内容并标记不完整，
     // 避免把半截回答当成正常结束（思考中途断流时表现为「只有思考、没有正文」）。
     const incomplete = !complete && frameCount > 0 && stop === undefined && !itemDone
+    pushSample(!incomplete && frameCount > 0)
     if (block) {
       yield { type: 'content_block_stop', index }
     }

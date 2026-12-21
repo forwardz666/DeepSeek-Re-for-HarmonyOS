@@ -137,6 +137,10 @@ type OpenAIFrame = {
   done?: boolean
   /** 收到过「正文消息产出完毕」的标记：部分网关不发送 response.completed，靠它判断正常收尾 */
   itemDone?: boolean
+  /** 正文是整段快照（如 output_item.done / 末帧 message）：已收到过正文增量时丢弃，避免同一段输出出现两遍 */
+  snapshot?: boolean
+  /** 思考是整段快照：已收到过思考增量时丢弃 */
+  thinkingSnapshot?: boolean
   usage?: MessageUsage
   title?: string
   error?: { message: string; code?: string }
@@ -296,15 +300,20 @@ const readChatChunk = (payload: Record<string, unknown>): OpenAIFrame => {
       },
     ]
   })
-  const text =
-    asString(delta.content) ??
-    asString(delta.text) ??
-    asString(delta.refusal) ??
-    asString(message.content) ??
-    asString(message.text)
+  const deltaText = asString(delta.content) ?? asString(delta.text) ?? asString(delta.refusal)
+  const messageText = asString(message.content) ?? asString(message.text)
+  const text = deltaText ?? messageText
+  const deltaThinking = chatThinkingText(delta)
+  const messageThinking = deltaThinking === undefined ? chatThinkingText(message) : undefined
+  const thinking = deltaThinking ?? messageThinking
   return {
     text,
-    thinking: chatThinkingText(delta) ?? chatThinkingText(message),
+    // 末帧用 message 给出完整内容时是快照：前面已经流过增量的话不能重复追加
+    ...(deltaText === undefined && messageText !== undefined ? { snapshot: true } : {}),
+    thinking,
+    ...(deltaThinking === undefined && messageThinking !== undefined
+      ? { thinkingSnapshot: true }
+      : {}),
     stop: finish && Object.hasOwn(stopReasons, finish) ? stopReasons[finish] : undefined,
     usage: openAIUsage(payload.usage, 'chat'),
     title: asString(delta.title),
@@ -443,7 +452,7 @@ const readResponseFrame = (
         done: true,
         stop: toolCalls.length > 0 ? 'tool_use' : 'end_turn',
         title: asString(response.title),
-        ...(fallbackText !== '' ? { text: fallbackText } : {}),
+        ...(fallbackText !== '' ? { text: fallbackText, snapshot: true } : {}),
         ...(toolCalls.length > 0 ? { toolCalls } : {}),
       }
     }
@@ -468,7 +477,7 @@ const readResponseFrame = (
           return {}
         }
         const thinking = reasoningItemText(item)
-        return thinking === undefined ? {} : { thinking }
+        return thinking === undefined ? {} : { thinking, thinkingSnapshot: true }
       }
       // 部分第三方网关不流式下发 response.output_text.delta，而是在
       // output_item.done 里一次性给出完整 message（content[].text）。
@@ -479,7 +488,9 @@ const readResponseFrame = (
       if (text === undefined) {
         return {}
       }
-      return payload.type === 'response.output_item.done' ? { text, itemDone: true } : {}
+      return payload.type === 'response.output_item.done'
+        ? { text, itemDone: true, snapshot: true }
+        : {}
     }
     case 'response.function_call_arguments.delta':
       return {

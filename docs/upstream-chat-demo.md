@@ -3,7 +3,7 @@
 - upstream: https://github.com/deepseek-ai/chat-demo
 - upstream base: `v0.1.1` / `5d5dd754ebc1948e977ddb880a9eb5aa25f37b4c`
 - 当前同步目标: `v0.1.4`
-- 当前应用版本: `v1.0.79`
+- 当前应用版本: `v1.0.83`
 - DB schema: `13`
 - 同步原则：只移植平台无关的附件、归档、链接安全等核心能力；不覆盖 Native Bridge、Provider 路由、设置 UI 和 DB schema。
 - 已同步:

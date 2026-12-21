@@ -76,6 +76,15 @@ const catalog = normalizeChatCatalog({
       apiKey: 'ext-key',
       toolProtocol: 'none',
     },
+    {
+      id: 'longcat',
+      name: 'LongCat',
+      kind: 'external',
+      endpoint: 'https://api.longcat.chat/openai/v1/responses',
+      format: 'responses',
+      apiKey: 'lc-key',
+      toolProtocol: 'none',
+    },
   ],
   models: [
     {
@@ -88,21 +97,32 @@ const catalog = normalizeChatCatalog({
       contextWindow: 1_000_000,
       maxOutputTokens: 384_000,
     },
+    {
+      id: 'longcat:longcat-2.6-flash-preview',
+      providerId: 'longcat',
+      apiModelId: 'LongCat-2.6-Flash-Preview',
+      displayName: 'LongCat-2.6-Flash-Preview',
+      enabled: true,
+      capabilities: { thinking: true, vision: true },
+    },
   ],
   deepseekModels: [{ id: 'deepseek-flash', enabled: true }],
   deepseekCustomModels: [],
 })
 
-const seed = () => {
-  const id = 'session'
+const seed = (
+  id = 'session',
+  providerId = 'opencode',
+  modelId = 'opencode:deepseek-v4.1-flash'
+) => {
   const session = {
     id,
     title: 'existing',
     createdAt: 0,
     updatedAt: 0,
     messages: [],
-    providerId: 'opencode',
-    modelId: 'opencode:deepseek-v4.1-flash',
+    providerId,
+    modelId,
   }
   useSettings.setState({
     apiKey: 'test-key',
@@ -265,4 +285,73 @@ test('读流中途连接重置（network）时保留正文并自动续写', asyn
   assert.ok(reply.metrics.totalTokens > 0)
   assert.equal(reply.metrics.estimated, true)
   assert.ok(reply.metrics.firstTokenAt !== undefined)
+})
+
+test('Responses 网关先流式增量、再发 output_item.done / completed：正文与思考都只出现一次', async () => {
+  const completed = {
+    id: 'resp_1',
+    object: 'response',
+    status: 'completed',
+    output: [
+      {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: '前半段后半段', annotations: [] }],
+      },
+    ],
+    usage: {
+      input_tokens: 120,
+      output_tokens: 80,
+      output_tokens_details: { reasoning_tokens: 20 },
+      input_tokens_details: { cached_tokens: 0 },
+    },
+  }
+  const events = [
+    { type: 'response.created', response: { id: 'resp_1', status: 'in_progress' } },
+    { type: 'response.reasoning_text.delta', delta: '先思考' },
+    {
+      type: 'response.output_item.done',
+      item: {
+        id: 'rs_1',
+        type: 'reasoning',
+        content: [{ type: 'reasoning_text', text: '先思考' }],
+      },
+    },
+    { type: 'response.output_text.delta', delta: '前半段' },
+    { type: 'response.output_text.delta', delta: '后半段' },
+    {
+      type: 'response.output_item.done',
+      item: {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: '前半段后半段', annotations: [] }],
+      },
+    },
+    { type: 'response.output_text.done' },
+    { type: 'response.completed', response: completed },
+  ]
+  const requests = installFetch([
+    () =>
+      sseResponse(
+        sse(events.map((event) => ({ sequence_number: 0, ...event })))
+      ),
+  ])
+  const id = seed('longcat-dup', 'longcat', 'longcat:longcat-2.6-flash-preview')
+  assert.equal(sendMessage(id), true)
+  const saved = await finish(id)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].headers.Authorization, 'Bearer lc-key')
+  assert.equal(requests[0].url, 'https://api.longcat.chat/openai/v1/responses')
+  const reply = replies(saved).at(-1)
+  assert.equal(reply.status, 'done')
+  assert.equal(replyText(reply), '前半段后半段')
+  const thinking = reply.blocks
+    .filter((block) => block.type === 'thinking')
+    .map((block) => block.thinking)
+    .join('')
+  assert.equal(thinking, '先思考')
+  assert.equal(reply.metrics.totalTokens, 200)
+  assert.equal(reply.metrics.outputTokens, 80)
 })

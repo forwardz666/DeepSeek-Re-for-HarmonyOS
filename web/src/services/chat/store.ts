@@ -57,6 +57,7 @@ import {
   normalizeSession,
   selectVersion,
 } from './branches.js'
+import { diagEvent } from '../diagStore.js'
 import type { ImportArchiveResult } from './history/importArchive.js'
 import {
   contextBudget,
@@ -2335,6 +2336,10 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         }
         break
       } catch (error) {
+        if (!controller.signal.aborted) {
+          const failure = error instanceof Error ? error : new Error(String(error))
+          diagEvent('error', 'chat', `${failure.name}: ${failure.message}`, failure.stack)
+        }
         if (controller.signal.aborted) {
           reply = settleReply(reply, 'stopped', Date.now())
           void recordChatRequestUsage({
