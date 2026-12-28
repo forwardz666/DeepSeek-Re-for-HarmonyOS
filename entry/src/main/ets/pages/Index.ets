@@ -771,13 +771,13 @@ struct Index {
     }
     try {
       cameraPicker.pick(ctx, [cameraPicker.PickerMediaType.PHOTO], profile)
-        .then((result: cameraPicker.PickerResult) => {
+        .then(async (result: cameraPicker.PickerResult): Promise<void> => {
           // resultCode 0 = 成功；取消时 uri 为空
           if (result.resultCode !== 0 || result.resultUri === '') {
             event.result.handleFileList([])
             return
           }
-          const copied = this.copyPickedToSandbox(result.resultUri, 'shot')
+          const copied = await this.copyPickedToSandbox(result.resultUri, 'shot')
           event.result.handleFileList(copied === '' ? [] : [`file://${copied}`])
         })
         .catch((err: BusinessError) => {
@@ -845,7 +845,7 @@ struct Index {
       MIMEType: photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE,
       maxSelectNumber: 9
     }
-    photoPicker.select(options).then((result: photoAccessHelper.PhotoSelectResult) => {
+    photoPicker.select(options).then(async (result: photoAccessHelper.PhotoSelectResult): Promise<void> => {
       const uris: Array<string> = result.photoUris
       if (!uris || uris.length === 0) {
         event.result.handleFileList([])
@@ -854,7 +854,7 @@ struct Index {
       const files: string[] = []
       const stamp = Date.now()
       for (let i = 0; i < uris.length; i++) {
-        const dst = this.copyPickedToSandbox(uris[i], `pick_${stamp}_${i}`)
+        const dst = await this.copyPickedToSandbox(uris[i], `pick_${stamp}_${i}`)
         if (dst !== '') {
           files.push(`file://${dst}`)
         }
@@ -871,18 +871,22 @@ struct Index {
    * ArkWeb 无法直接读媒体 uri，必须落地成真实文件再回传 file:// 路径；
    * uri 不携带可靠扩展名，靠魔数嗅探。
    */
-  private copyPickedToSandbox(uri: string, nameHint: string): string {
+  private async copyPickedToSandbox(uri: string, nameHint: string): Promise<string> {
     try {
       const ctx = getContext(this) as common.UIAbilityContext
       const dir = `${ctx.cacheDir}/picked`
-      this.ensureDir(dir)
-      const src = fs.openSync(uri, fs.OpenMode.READ_ONLY)
+      await this.ensureDir(dir)
       const tmp = `${dir}/${nameHint}`
-      fs.copyFileSync(src.fd, tmp)
-      fs.closeSync(src.fd)
-      const dst = `${tmp}.${this.sniffImageExt(tmp)}`
+      const src: fs.File = await fs.open(uri, fs.OpenMode.READ_ONLY)
       try {
-        fs.renameSync(tmp, dst)
+        await fs.copyFile(src.fd, tmp)
+      } finally {
+        await fs.close(src.fd)
+      }
+      const ext: string = await this.sniffImageExt(tmp)
+      const dst = `${tmp}.${ext}`
+      try {
+        await fs.rename(tmp, dst)
         return dst
       } catch (err) {
         // 改名失败则返回无扩展名临时文件（Web 侧仍能读到内容）
@@ -894,29 +898,31 @@ struct Index {
     }
   }
 
-  /** fs.accessSync 对不存在的路径会抛异常而非返回 false，必须 try/catch。 */
-  private ensureDir(dir: string): void {
+  private async ensureDir(dir: string): Promise<void> {
     try {
-      if (fs.accessSync(dir)) {
+      if (await fs.access(dir)) {
         return
       }
     } catch (err) {
       // 不存在或其他异常：尝试创建
     }
     try {
-      fs.mkdirSync(dir, true)
+      await fs.mkdir(dir, true)
     } catch (err) {
       console.error(`ensureDir failed: ${dir} ${JSON.stringify(err)}`)
     }
   }
 
   /** 读头部魔数推断扩展名（相册 uri 不携带文件名信息）。 */
-  private sniffImageExt(path: string): string {
+  private async sniffImageExt(path: string): Promise<string> {
     try {
-      const file = fs.openSync(path, fs.OpenMode.READ_ONLY)
       const buf = new ArrayBuffer(12)
-      fs.readSync(file.fd, buf, { offset: 0, length: 12 })
-      fs.closeSync(file.fd)
+      const file: fs.File = await fs.open(path, fs.OpenMode.READ_ONLY)
+      try {
+        await fs.read(file.fd, buf)
+      } finally {
+        await fs.close(file.fd)
+      }
       const b = new Uint8Array(buf)
       if (b[0] === 0xFF && b[1] === 0xD8) {
         return 'jpg'

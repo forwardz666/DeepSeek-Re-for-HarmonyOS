@@ -150,10 +150,14 @@ export class ImageSaveService {
   /** 读文件头魔数，返回真实图片扩展名（永远返回非空值）。 */
   private sniffImageExt(path: string): string {
     try {
-      const file = fs.openSync(path, fs.OpenMode.READ_ONLY)
       const buf = new ArrayBuffer(16)
-      const read = fs.readSync(file.fd, buf, { offset: 0, length: 16 })
-      fs.closeSync(file.fd)
+      const file: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY)
+      let read: number = 0
+      try {
+        read = fs.readSync(file.fd, buf)
+      } finally {
+        fs.closeSync(file.fd)
+      }
       if (read < 4) {
         return 'jpg'
       }
